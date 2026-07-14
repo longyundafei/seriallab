@@ -11,6 +11,11 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <limits.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#else
+#include <limits.h>
+#include <unistd.h>
 #endif
 
 typedef enum {
@@ -66,6 +71,16 @@ typedef struct {
     GtkButton *quick_add_button;
     GtkButton *quick_loop_button;
     GtkWidget *quick_close_button;
+    GtkToggleButton *logging_button;
+    GtkButton *log_directory_button;
+    FILE *log_file;
+    char *log_directory;
+    char *log_file_path;
+    char *log_session_stamp;
+    char *settings_path;
+    gsize log_file_size;
+    guint log_file_sequence;
+    gboolean logging_toggle_updating;
     GPtrArray *quick_rows;
     GPtrArray *quick_sequence;
     char *quick_config_path;
@@ -97,6 +112,11 @@ typedef struct {
 
 static void stop_auto_send(AppState *state);
 static void stop_quick_loop(AppState *state, gboolean add_log);
+
+enum {
+    DISPLAY_MAX_LINES = 20000,
+    LOG_FILE_MAX_BYTES = 10 * 1024 * 1024
+};
 
 #ifdef __APPLE__
 static void configure_macos_bundle(void) {
@@ -205,6 +225,188 @@ static GtkWidget *make_field(const char *label_text, GtkWidget *control) {
     return box;
 }
 
+static char *application_directory(void) {
+#ifdef _WIN32
+    gunichar2 path_utf16[32768];
+    const DWORD length = GetModuleFileNameW(NULL, path_utf16, G_N_ELEMENTS(path_utf16));
+    if (length > 0 && length < G_N_ELEMENTS(path_utf16)) {
+        char *path_utf8 = g_utf16_to_utf8(path_utf16, (glong)length, NULL, NULL, NULL);
+        if (path_utf8 != NULL) {
+            char *directory = g_path_get_dirname(path_utf8);
+            g_free(path_utf8);
+            return directory;
+        }
+    }
+#elif defined(__APPLE__)
+    char executable_path[PATH_MAX];
+    uint32_t path_size = sizeof(executable_path);
+    if (_NSGetExecutablePath(executable_path, &path_size) == 0) {
+        char *canonical = g_canonicalize_filename(executable_path, NULL);
+        char *macos_dir = g_path_get_dirname(canonical);
+        char *macos_name = g_path_get_basename(macos_dir);
+        if (g_strcmp0(macos_name, "MacOS") == 0) {
+            char *contents_dir = g_path_get_dirname(macos_dir);
+            char *contents_name = g_path_get_basename(contents_dir);
+            if (g_strcmp0(contents_name, "Contents") == 0) {
+                char *app_path = g_path_get_dirname(contents_dir);
+                char *app_parent = g_path_get_dirname(app_path);
+                g_free(app_path);
+                g_free(contents_name);
+                g_free(contents_dir);
+                g_free(macos_name);
+                g_free(macos_dir);
+                g_free(canonical);
+                return app_parent;
+            }
+            g_free(contents_name);
+            g_free(contents_dir);
+        }
+        g_free(macos_name);
+        g_free(canonical);
+        return macos_dir;
+    }
+#else
+    char executable_path[PATH_MAX];
+    const ssize_t length = readlink("/proc/self/exe", executable_path,
+                                    sizeof(executable_path) - 1);
+    if (length > 0) {
+        executable_path[length] = '\0';
+        return g_path_get_dirname(executable_path);
+    }
+#endif
+    return g_get_current_dir();
+}
+
+static char *effective_log_directory(const AppState *state) {
+    if (state->log_directory != NULL && *state->log_directory != '\0') {
+        return g_strdup(state->log_directory);
+    }
+    return application_directory();
+}
+
+static void update_log_directory_tooltip(AppState *state) {
+    if (state->log_directory_button == NULL) {
+        return;
+    }
+    char *directory = effective_log_directory(state);
+    char *tooltip = g_strdup_printf("日志保存目录：%s", directory);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(state->log_directory_button), tooltip);
+    g_free(tooltip);
+    g_free(directory);
+}
+
+static void load_log_settings(AppState *state) {
+    GKeyFile *key_file = g_key_file_new();
+    if (g_key_file_load_from_file(key_file, state->settings_path,
+                                  G_KEY_FILE_NONE, NULL)) {
+        state->log_directory = g_key_file_get_string(key_file, "logging",
+                                                     "directory", NULL);
+        if (state->log_directory != NULL &&
+            !g_file_test(state->log_directory, G_FILE_TEST_IS_DIR)) {
+            g_clear_pointer(&state->log_directory, g_free);
+        }
+    }
+    g_key_file_unref(key_file);
+}
+
+static void save_log_settings(AppState *state) {
+    GKeyFile *key_file = g_key_file_new();
+    if (state->log_directory != NULL && *state->log_directory != '\0') {
+        g_key_file_set_string(key_file, "logging", "directory", state->log_directory);
+    }
+    gsize length = 0;
+    char *contents = g_key_file_to_data(key_file, &length, NULL);
+    char *directory = g_path_get_dirname(state->settings_path);
+    g_mkdir_with_parents(directory, 0700);
+    g_file_set_contents(state->settings_path, contents, (gssize)length, NULL);
+    g_free(directory);
+    g_free(contents);
+    g_key_file_unref(key_file);
+}
+
+static void close_offline_log(AppState *state) {
+    if (state->log_file != NULL) {
+        fflush(state->log_file);
+        fclose(state->log_file);
+        state->log_file = NULL;
+    }
+    g_clear_pointer(&state->log_file_path, g_free);
+    state->log_file_size = 0;
+}
+
+static gboolean open_next_offline_log(AppState *state) {
+    char *directory = effective_log_directory(state);
+    if (g_mkdir_with_parents(directory, 0755) != 0) {
+        g_free(directory);
+        return FALSE;
+    }
+
+    char *path = NULL;
+    do {
+        g_free(path);
+        char *filename = state->log_file_sequence == 0
+            ? g_strdup_printf("SerialLab_%s.log", state->log_session_stamp)
+            : g_strdup_printf("SerialLab_%s_%03u.log", state->log_session_stamp,
+                              state->log_file_sequence);
+        path = g_build_filename(directory, filename, NULL);
+        g_free(filename);
+        if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+            state->log_file_sequence++;
+        } else {
+            break;
+        }
+    } while (TRUE);
+
+    FILE *file = g_fopen(path, "wb");
+    g_free(directory);
+    if (file == NULL) {
+        g_free(path);
+        return FALSE;
+    }
+    state->log_file = file;
+    state->log_file_path = path;
+    state->log_file_size = 0;
+    return TRUE;
+}
+
+static gboolean write_offline_log(AppState *state, const char *data, gsize length) {
+    gsize offset = 0;
+    while (offset < length) {
+        if (state->log_file == NULL && !open_next_offline_log(state)) {
+            return FALSE;
+        }
+        if (state->log_file_size >= LOG_FILE_MAX_BYTES) {
+            close_offline_log(state);
+            state->log_file_sequence++;
+            continue;
+        }
+        const gsize available = LOG_FILE_MAX_BYTES - state->log_file_size;
+        const gsize chunk = MIN(length - offset, available);
+        const size_t written = fwrite(data + offset, 1, chunk, state->log_file);
+        state->log_file_size += written;
+        offset += written;
+        if (written != chunk) {
+            close_offline_log(state);
+            return FALSE;
+        }
+        fflush(state->log_file);
+    }
+    return TRUE;
+}
+
+static void trim_display_lines(AppState *state) {
+    const int line_count = gtk_text_buffer_get_line_count(state->log_buffer);
+    const int excess = line_count - (DISPLAY_MAX_LINES + 1);
+    if (excess <= 0) {
+        return;
+    }
+    GtkTextIter start;
+    GtkTextIter end;
+    gtk_text_buffer_get_start_iter(state->log_buffer, &start);
+    gtk_text_buffer_get_iter_at_line(state->log_buffer, &end, excess);
+    gtk_text_buffer_delete(state->log_buffer, &start, &end);
+}
+
 static void append_log(AppState *state, const char *direction, const char *content) {
     GtkTextIter end;
     char timestamp[24];
@@ -222,6 +424,30 @@ static void append_log(AppState *state, const char *direction, const char *conte
     snprintf(timestamp, sizeof(timestamp), "%02d:%02d:%02d.%03d  ",
              local_time.tm_hour, local_time.tm_min, local_time.tm_sec, milliseconds);
     snprintf(direction_field, sizeof(direction_field), "%-2s  ", direction);
+
+    if (state->log_file != NULL) {
+        GString *offline_line = g_string_new(NULL);
+        if (state->show_timestamp == NULL ||
+            gtk_toggle_button_get_active(state->show_timestamp)) {
+            g_string_append(offline_line, timestamp);
+        }
+        if (state->show_direction == NULL ||
+            gtk_toggle_button_get_active(state->show_direction)) {
+            g_string_append(offline_line, direction_field);
+        }
+        g_string_append(offline_line, content);
+        g_string_append_c(offline_line, '\n');
+        if (!write_offline_log(state, offline_line->str, offline_line->len) &&
+            state->logging_button != NULL) {
+            state->logging_toggle_updating = TRUE;
+            gtk_toggle_button_set_active(state->logging_button, FALSE);
+            gtk_button_set_label(GTK_BUTTON(state->logging_button), "日志写入失败");
+            gtk_widget_set_sensitive(GTK_WIDGET(state->log_directory_button), TRUE);
+            state->logging_toggle_updating = FALSE;
+        }
+        g_string_free(offline_line, TRUE);
+    }
+
     gtk_text_buffer_get_end_iter(state->log_buffer, &end);
     gtk_text_buffer_insert_with_tags(state->log_buffer, &end, timestamp, -1,
                                      state->timestamp_tag, NULL);
@@ -229,6 +455,7 @@ static void append_log(AppState *state, const char *direction, const char *conte
                                      state->direction_tag, NULL);
     gtk_text_buffer_insert(state->log_buffer, &end, content, -1);
     gtk_text_buffer_insert(state->log_buffer, &end, "\n", 1);
+    trim_display_lines(state);
     if (state->auto_scroll != NULL &&
         gtk_toggle_button_get_active(state->auto_scroll)) {
         gtk_text_view_scroll_mark_onscreen(state->log_view, state->log_end_mark);
@@ -1320,6 +1547,107 @@ static void on_refresh_clicked(GtkButton *button, gpointer user_data) {
     refresh_ports(user_data);
 }
 
+static gboolean start_offline_logging(AppState *state) {
+    close_offline_log(state);
+    g_clear_pointer(&state->log_session_stamp, g_free);
+    GDateTime *now = g_date_time_new_now_local();
+    state->log_session_stamp = g_date_time_format(now, "%Y%m%d_%H%M%S");
+    g_date_time_unref(now);
+    state->log_file_sequence = 0;
+    if (!open_next_offline_log(state)) {
+        return FALSE;
+    }
+
+    GtkTextIter start;
+    GtkTextIter end;
+    gtk_text_buffer_get_bounds(state->log_buffer, &start, &end);
+    char *visible_contents = gtk_text_buffer_get_text(state->log_buffer, &start, &end,
+                                                      FALSE);
+    const gboolean saved = visible_contents == NULL || *visible_contents == '\0' ||
+        write_offline_log(state, visible_contents, strlen(visible_contents));
+    g_free(visible_contents);
+    if (!saved) {
+        close_offline_log(state);
+    }
+    return saved;
+}
+
+static void on_logging_toggled(GtkToggleButton *button, gpointer user_data) {
+    AppState *state = user_data;
+    if (state->logging_toggle_updating) {
+        return;
+    }
+
+    if (gtk_toggle_button_get_active(button)) {
+        if (!start_offline_logging(state)) {
+            state->logging_toggle_updating = TRUE;
+            gtk_toggle_button_set_active(button, FALSE);
+            gtk_button_set_label(GTK_BUTTON(button), "开始日志记录");
+            state->logging_toggle_updating = FALSE;
+            append_log(state, "!!", "无法创建日志文件，请检查保存目录权限");
+            return;
+        }
+        gtk_button_set_label(GTK_BUTTON(button), "停止日志记录");
+        gtk_widget_set_sensitive(GTK_WIDGET(state->log_directory_button), FALSE);
+        char *message = g_strdup_printf("离线日志已开始：%s", state->log_file_path);
+        append_log(state, "--", message);
+        g_free(message);
+    } else {
+        char *last_path = g_strdup(state->log_file_path);
+        close_offline_log(state);
+        gtk_button_set_label(GTK_BUTTON(button), "开始日志记录");
+        gtk_widget_set_sensitive(GTK_WIDGET(state->log_directory_button), TRUE);
+        if (last_path != NULL) {
+            char *message = g_strdup_printf("离线日志已停止：%s", last_path);
+            append_log(state, "--", message);
+            g_free(message);
+        }
+        g_free(last_path);
+    }
+}
+
+static void on_log_directory_selected(GObject *source,
+                                      GAsyncResult *result,
+                                      gpointer user_data) {
+    AppState *state = user_data;
+    GError *error = NULL;
+    GFile *folder = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(source),
+                                                         result, &error);
+    if (folder != NULL) {
+        char *path = g_file_get_path(folder);
+        if (path != NULL) {
+            g_free(state->log_directory);
+            state->log_directory = path;
+            save_log_settings(state);
+            update_log_directory_tooltip(state);
+            char *message = g_strdup_printf("日志保存目录：%s", state->log_directory);
+            append_log(state, "--", message);
+            g_free(message);
+        }
+        g_object_unref(folder);
+    } else if (error != NULL &&
+               !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED) &&
+               !g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_CANCELLED)) {
+        append_log(state, "!!", error->message);
+    }
+    g_clear_error(&error);
+}
+
+static void on_choose_log_directory(GtkButton *button, gpointer user_data) {
+    (void)button;
+    AppState *state = user_data;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "选择日志保存目录");
+    char *directory = effective_log_directory(state);
+    GFile *initial = g_file_new_for_path(directory);
+    gtk_file_dialog_set_initial_folder(dialog, initial);
+    gtk_file_dialog_select_folder(dialog, GTK_WINDOW(state->window), NULL,
+                                  on_log_directory_selected, state);
+    g_object_unref(initial);
+    g_free(directory);
+    g_object_unref(dialog);
+}
+
 static GtkWidget *build_topbar(AppState *state) {
     static const char *ports[] = {"未发现串口", NULL};
     static const char *baud_rates[] = {
@@ -1387,15 +1715,25 @@ static GtkWidget *build_sidebar(AppState *state) {
     state->quick_panel_toggle = GTK_TOGGLE_BUTTON(
         gtk_toggle_button_new_with_label("多条字符串发送"));
     GtkWidget *statistics = gtk_button_new_with_label("数据统计");
-    GtkWidget *logging = gtk_button_new_with_label("日志记录");
+    state->logging_button = GTK_TOGGLE_BUTTON(
+        gtk_toggle_button_new_with_label("开始日志记录"));
+    state->log_directory_button = GTK_BUTTON(
+        gtk_button_new_with_label("选择日志目录"));
     gtk_widget_add_css_class(GTK_WIDGET(state->quick_panel_toggle), "flat");
     gtk_widget_add_css_class(statistics, "flat");
-    gtk_widget_add_css_class(logging, "flat");
+    gtk_widget_add_css_class(GTK_WIDGET(state->logging_button), "flat");
+    gtk_widget_add_css_class(GTK_WIDGET(state->log_directory_button), "flat");
     g_signal_connect(state->quick_panel_toggle, "toggled",
                      G_CALLBACK(on_quick_panel_toggled), state);
+    g_signal_connect(state->logging_button, "toggled",
+                     G_CALLBACK(on_logging_toggled), state);
+    g_signal_connect(state->log_directory_button, "clicked",
+                     G_CALLBACK(on_choose_log_directory), state);
     gtk_box_append(GTK_BOX(sidebar), GTK_WIDGET(state->quick_panel_toggle));
     gtk_box_append(GTK_BOX(sidebar), statistics);
-    gtk_box_append(GTK_BOX(sidebar), logging);
+    gtk_box_append(GTK_BOX(sidebar), GTK_WIDGET(state->logging_button));
+    gtk_box_append(GTK_BOX(sidebar), GTK_WIDGET(state->log_directory_button));
+    update_log_directory_tooltip(state);
 
     GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_vexpand(spacer, TRUE);
@@ -1618,12 +1956,14 @@ static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
         state->quick_save_source_id = 0;
     }
     quick_save_now(state);
+    close_offline_log(state);
     state->window = NULL;
     sl_serial_session_close(&state->session);
 }
 
 static void app_state_free(gpointer data) {
     AppState *state = data;
+    close_offline_log(state);
     sl_serial_session_destroy(&state->session);
     if (state->quick_rows != NULL) {
         g_ptr_array_unref(state->quick_rows);
@@ -1632,6 +1972,9 @@ static void app_state_free(gpointer data) {
         g_ptr_array_unref(state->quick_sequence);
     }
     g_free(state->quick_config_path);
+    g_free(state->settings_path);
+    g_free(state->log_directory);
+    g_free(state->log_session_stamp);
     g_free(state);
 }
 
@@ -1650,11 +1993,16 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     state->quick_sequence = g_ptr_array_new();
     state->quick_config_path = g_build_filename(g_get_user_config_dir(), "seriallab",
                                                 "quick-strings.ini", NULL);
+    state->settings_path = g_build_filename(g_get_user_config_dir(), "seriallab",
+                                            "settings.ini", NULL);
+    load_log_settings(state);
     if (sl_serial_session_init(&state->session, 1024 * 1024,
                                on_serial_data_ready, state) != 0) {
         g_ptr_array_unref(state->quick_rows);
         g_ptr_array_unref(state->quick_sequence);
         g_free(state->quick_config_path);
+        g_free(state->settings_path);
+        g_free(state->log_directory);
         g_free(state);
         return;
     }
