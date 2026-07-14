@@ -27,6 +27,7 @@ if(SERIALLAB_BUILD_GUI)
     if(GTK4_FOUND AND LIBSERIALPORT_FOUND)
         add_library(seriallab_serial STATIC
             src/serial/serial_session.c
+            src/serial/virtual_port_pair.c
         )
         target_compile_features(seriallab_serial PRIVATE c_std_11)
         target_link_libraries(seriallab_serial PUBLIC
@@ -57,6 +58,11 @@ if(SERIALLAB_BUILD_GUI)
             add_executable(port_discovery_test tests/port_discovery_test.c)
             target_link_libraries(port_discovery_test PRIVATE seriallab_serial)
             add_test(NAME port_discovery_test COMMAND port_discovery_test)
+            if(NOT WIN32)
+                add_executable(virtual_port_pair_test tests/virtual_port_pair_test.c)
+                target_link_libraries(virtual_port_pair_test PRIVATE seriallab_serial)
+                add_test(NAME virtual_port_pair_test COMMAND virtual_port_pair_test)
+            endif()
         endif()
 
         install(TARGETS seriallab RUNTIME DESTINATION bin BUNDLE DESTINATION .)

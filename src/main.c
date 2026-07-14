@@ -1,4 +1,5 @@
 #include "serial/serial_session.h"
+#include "serial/virtual_port_pair.h"
 
 #include <gtk/gtk.h>
 #include <glib/gstdio.h>
@@ -73,6 +74,11 @@ typedef struct {
     GtkWidget *quick_close_button;
     GtkToggleButton *logging_button;
     GtkButton *log_directory_button;
+    GtkWidget *virtual_pair_window;
+    GtkBox *virtual_pair_list;
+    GtkLabel *virtual_pair_status_label;
+    GPtrArray *virtual_pairs;
+    char *connected_port;
     FILE *log_file;
     char *log_directory;
     char *log_file_path;
@@ -112,6 +118,8 @@ typedef struct {
 
 static void stop_auto_send(AppState *state);
 static void stop_quick_loop(AppState *state, gboolean add_log);
+static void on_virtual_pair_delete(GtkButton *button, gpointer user_data);
+static void update_virtual_pair_list(AppState *state);
 
 enum {
     DISPLAY_MAX_LINES = 20000,
@@ -175,6 +183,8 @@ static const char *APP_CSS =
     "button { padding: 0 9px; font-weight: 600; }"
     "entry { padding: 0 8px; }"
     "dropdown > button { padding: 0 8px; }"
+    ".virtual-pair-row { background: alpha(@theme_base_color, 0.72); border: 1px solid @borders; border-radius: 8px; padding: 9px; }"
+    ".port-path { font-family: 'SF Mono', 'Cascadia Mono', 'Noto Sans Mono', monospace; font-size: 10px; }"
     ".topbar { background: @theme_base_color; border-bottom: 1px solid @borders; padding: 9px 12px; }"
     ".connection-hotspot { min-height: 7px; padding: 0; border: 0; border-radius: 0; background: transparent; }"
     ".connected-shell .connection-hotspot { background: @theme_selected_bg_color; opacity: 0.22; }"
@@ -524,19 +534,31 @@ static const char *selected_string(GtkDropDown *dropdown) {
 }
 
 static void refresh_ports(AppState *state) {
+    const char *selected = selected_string(state->port_dropdown);
+    char *preferred = g_strdup(state->connected_port != NULL
+                               ? state->connected_port : selected);
     GtkStringList *model = gtk_string_list_new(NULL);
     GPtrArray *ports = sl_serial_list_ports();
+    guint preferred_index = 0;
+    gboolean preferred_found = FALSE;
 
     for (guint i = 0; i < ports->len; ++i) {
-        gtk_string_list_append(model, g_ptr_array_index(ports, i));
+        const char *port = g_ptr_array_index(ports, i);
+        gtk_string_list_append(model, port);
+        if (preferred != NULL && strcmp(preferred, port) == 0) {
+            preferred_index = i;
+            preferred_found = TRUE;
+        }
     }
     g_ptr_array_unref(ports);
     if (g_list_model_get_n_items(G_LIST_MODEL(model)) == 0) {
         gtk_string_list_append(model, "未发现串口");
     }
     gtk_drop_down_set_model(state->port_dropdown, G_LIST_MODEL(model));
-    gtk_drop_down_set_selected(state->port_dropdown, 0);
+    gtk_drop_down_set_selected(state->port_dropdown,
+                               preferred_found ? preferred_index : 0);
     g_object_unref(model);
+    g_free(preferred);
 }
 
 static gboolean hide_connection_bar(gpointer user_data) {
@@ -622,6 +644,7 @@ static void on_connect_clicked(GtkButton *button, gpointer user_data) {
         stop_auto_send(state);
         stop_quick_loop(state, FALSE);
         sl_serial_session_close(&state->session);
+        g_clear_pointer(&state->connected_port, g_free);
         set_connection_ui(state, FALSE);
         append_log(state, "--", "串口已断开");
         return;
@@ -652,6 +675,8 @@ static void on_connect_clicked(GtkButton *button, gpointer user_data) {
     }
 
     if (sl_serial_session_open(&state->session, port_name, &config) == 0) {
+        g_free(state->connected_port);
+        state->connected_port = g_strdup(port_name);
         set_connection_ui(state, TRUE);
         char message[256];
         static const char parity_codes[] = {'N', 'E', 'O'};
@@ -1701,6 +1726,199 @@ static GtkWidget *build_topbar(AppState *state) {
     return bar;
 }
 
+static void rebuild_virtual_pair_list(AppState *state) {
+    GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(state->virtual_pair_list));
+    while (child != NULL) {
+        GtkWidget *next = gtk_widget_get_next_sibling(child);
+        gtk_box_remove(state->virtual_pair_list, child);
+        child = next;
+    }
+
+    if (state->virtual_pairs->len == 0) {
+        GtkWidget *empty = make_label("尚未创建虚拟串口对", "section-title", 0.5f);
+        gtk_widget_set_margin_top(empty, 28);
+        gtk_box_append(state->virtual_pair_list, empty);
+        return;
+    }
+
+    for (guint i = 0; i < state->virtual_pairs->len; ++i) {
+        SlVirtualPortPair *pair = g_ptr_array_index(state->virtual_pairs, i);
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        gtk_widget_add_css_class(row, "virtual-pair-row");
+
+        char *number = g_strdup_printf("%02u", i + 1);
+        GtkWidget *index = make_label(number, "panel-title", 0.5f);
+        gtk_widget_set_size_request(index, 28, -1);
+        g_free(number);
+        gtk_box_append(GTK_BOX(row), index);
+
+        GtkWidget *ports = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+        gtk_widget_set_hexpand(ports, TRUE);
+        char *endpoint_a = g_strdup_printf("A  %s",
+            sl_virtual_port_pair_endpoint_a(pair));
+        char *endpoint_b = g_strdup_printf("B  %s",
+            sl_virtual_port_pair_endpoint_b(pair));
+        GtkWidget *label_a = make_label(endpoint_a, "port-path", 0.0f);
+        GtkWidget *label_b = make_label(endpoint_b, "port-path", 0.0f);
+        gtk_label_set_selectable(GTK_LABEL(label_a), TRUE);
+        gtk_label_set_selectable(GTK_LABEL(label_b), TRUE);
+        gtk_box_append(GTK_BOX(ports), label_a);
+        gtk_box_append(GTK_BOX(ports), label_b);
+        gtk_box_append(GTK_BOX(row), ports);
+        g_free(endpoint_a);
+        g_free(endpoint_b);
+
+        GtkWidget *delete_button = gtk_button_new_with_label("删除");
+        gtk_widget_add_css_class(delete_button, "destructive-action");
+        g_object_set_data(G_OBJECT(delete_button), "virtual-pair", pair);
+        g_signal_connect(delete_button, "clicked",
+                         G_CALLBACK(on_virtual_pair_delete), state);
+        gtk_box_append(GTK_BOX(row), delete_button);
+        gtk_box_append(state->virtual_pair_list, row);
+    }
+}
+
+static void on_virtual_pair_delete(GtkButton *button, gpointer user_data) {
+    AppState *state = user_data;
+    SlVirtualPortPair *pair = g_object_get_data(G_OBJECT(button), "virtual-pair");
+    guint index = 0;
+    for (; index < state->virtual_pairs->len; ++index) {
+        if (g_ptr_array_index(state->virtual_pairs, index) == pair) {
+            break;
+        }
+    }
+    if (index == state->virtual_pairs->len) {
+        return;
+    }
+
+    char *endpoint_a = g_strdup(sl_virtual_port_pair_endpoint_a(pair));
+    char *endpoint_b = g_strdup(sl_virtual_port_pair_endpoint_b(pair));
+    if (state->connected_port != NULL &&
+        (strcmp(state->connected_port, endpoint_a) == 0 ||
+         strcmp(state->connected_port, endpoint_b) == 0)) {
+        stop_auto_send(state);
+        stop_quick_loop(state, FALSE);
+        sl_serial_session_close(&state->session);
+        g_clear_pointer(&state->connected_port, g_free);
+        set_connection_ui(state, FALSE);
+        append_log(state, "--", "已断开即将删除的虚拟串口");
+    }
+
+    char *remove_error = NULL;
+    if (!sl_virtual_port_pair_remove(pair, &remove_error)) {
+        gtk_label_set_text(state->virtual_pair_status_label,
+                           remove_error != NULL ? remove_error : "删除失败");
+        append_log(state, "!!",
+                   remove_error != NULL ? remove_error : "删除虚拟串口对失败");
+        g_free(remove_error);
+        g_free(endpoint_a);
+        g_free(endpoint_b);
+        return;
+    }
+    g_ptr_array_remove_index(state->virtual_pairs, index);
+    update_virtual_pair_list(state);
+    refresh_ports(state);
+    gtk_label_set_text(state->virtual_pair_status_label, "虚拟串口对已删除");
+    char *message = g_strdup_printf("已删除虚拟串口对：%s ↔ %s",
+                                    endpoint_a, endpoint_b);
+    append_log(state, "--", message);
+    g_free(message);
+    g_free(endpoint_a);
+    g_free(endpoint_b);
+}
+
+static void update_virtual_pair_list(AppState *state) {
+    rebuild_virtual_pair_list(state);
+}
+
+static void on_virtual_pair_create(GtkButton *button, gpointer user_data) {
+    (void)button;
+    AppState *state = user_data;
+    char *error_message = NULL;
+    SlVirtualPortPair *pair = sl_virtual_port_pair_create(&error_message);
+    if (pair == NULL) {
+        gtk_label_set_text(state->virtual_pair_status_label,
+                           error_message != NULL ? error_message : "创建失败");
+        append_log(state, "!!",
+                   error_message != NULL ? error_message : "创建虚拟串口对失败");
+        g_free(error_message);
+        return;
+    }
+
+    g_ptr_array_add(state->virtual_pairs, pair);
+    update_virtual_pair_list(state);
+    refresh_ports(state);
+    char *status = g_strdup_printf("已创建：%s ↔ %s",
+        sl_virtual_port_pair_endpoint_a(pair),
+        sl_virtual_port_pair_endpoint_b(pair));
+    gtk_label_set_text(state->virtual_pair_status_label, status);
+    append_log(state, "--", status);
+    g_free(status);
+}
+
+static GtkWidget *build_virtual_pair_window(AppState *state) {
+    GtkWidget *window = gtk_application_window_new(state->application);
+    gtk_window_set_title(GTK_WINDOW(window), "虚拟串口对");
+    gtk_window_set_default_size(GTK_WINDOW(window), 620, 420);
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(state->window));
+    gtk_window_set_hide_on_close(GTK_WINDOW(window), TRUE);
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_top(root, 14);
+    gtk_widget_set_margin_bottom(root, 14);
+    gtk_widget_set_margin_start(root, 14);
+    gtk_widget_set_margin_end(root, 14);
+    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *titles = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    gtk_widget_set_hexpand(titles, TRUE);
+    gtk_box_append(GTK_BOX(titles),
+                   make_label("虚拟串口对", "composer-title", 0.0f));
+#ifdef _WIN32
+    const char *description = "创建相互连通的 COM 口；需要已安装 com0com 驱动并具有管理员权限。";
+#else
+    const char *description = "程序直接创建并桥接两个系统 PTY，不依赖 socat 或外部脚本；退出程序时自动释放。";
+#endif
+    GtkWidget *description_label = make_label(description, NULL, 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(description_label), TRUE);
+    gtk_box_append(GTK_BOX(titles), description_label);
+    gtk_box_append(GTK_BOX(header), titles);
+    GtkWidget *create_button = gtk_button_new_with_label("新建串口对");
+    gtk_widget_add_css_class(create_button, "primary-button");
+    g_signal_connect(create_button, "clicked",
+                     G_CALLBACK(on_virtual_pair_create), state);
+    gtk_box_append(GTK_BOX(header), create_button);
+    gtk_box_append(GTK_BOX(root), header);
+
+    char *backend_reason = NULL;
+    const gboolean backend_available =
+        sl_virtual_port_pair_backend_available(&backend_reason);
+    state->virtual_pair_status_label = GTK_LABEL(
+        make_label(backend_available ? "准备就绪" : backend_reason, NULL, 0.0f));
+    gtk_label_set_wrap(state->virtual_pair_status_label, TRUE);
+    gtk_box_append(GTK_BOX(root), GTK_WIDGET(state->virtual_pair_status_label));
+    g_free(backend_reason);
+
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(scroll, TRUE);
+    state->virtual_pair_list = GTK_BOX(
+        gtk_box_new(GTK_ORIENTATION_VERTICAL, 6));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),
+                                  GTK_WIDGET(state->virtual_pair_list));
+    gtk_box_append(GTK_BOX(root), scroll);
+    gtk_window_set_child(GTK_WINDOW(window), root);
+    update_virtual_pair_list(state);
+    return window;
+}
+
+static void on_virtual_pair_manager_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    AppState *state = user_data;
+    if (state->virtual_pair_window == NULL) {
+        state->virtual_pair_window = build_virtual_pair_window(state);
+    }
+    gtk_window_present(GTK_WINDOW(state->virtual_pair_window));
+}
+
 static GtkWidget *build_sidebar(AppState *state) {
     GtkWidget *sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(sidebar, "sidebar");
@@ -1715,21 +1933,26 @@ static GtkWidget *build_sidebar(AppState *state) {
     state->quick_panel_toggle = GTK_TOGGLE_BUTTON(
         gtk_toggle_button_new_with_label("多条字符串发送"));
     GtkWidget *statistics = gtk_button_new_with_label("数据统计");
+    GtkWidget *virtual_pairs = gtk_button_new_with_label("虚拟串口对");
     state->logging_button = GTK_TOGGLE_BUTTON(
         gtk_toggle_button_new_with_label("开始日志记录"));
     state->log_directory_button = GTK_BUTTON(
         gtk_button_new_with_label("选择日志目录"));
     gtk_widget_add_css_class(GTK_WIDGET(state->quick_panel_toggle), "flat");
     gtk_widget_add_css_class(statistics, "flat");
+    gtk_widget_add_css_class(virtual_pairs, "flat");
     gtk_widget_add_css_class(GTK_WIDGET(state->logging_button), "flat");
     gtk_widget_add_css_class(GTK_WIDGET(state->log_directory_button), "flat");
     g_signal_connect(state->quick_panel_toggle, "toggled",
                      G_CALLBACK(on_quick_panel_toggled), state);
+    g_signal_connect(virtual_pairs, "clicked",
+                     G_CALLBACK(on_virtual_pair_manager_clicked), state);
     g_signal_connect(state->logging_button, "toggled",
                      G_CALLBACK(on_logging_toggled), state);
     g_signal_connect(state->log_directory_button, "clicked",
                      G_CALLBACK(on_choose_log_directory), state);
     gtk_box_append(GTK_BOX(sidebar), GTK_WIDGET(state->quick_panel_toggle));
+    gtk_box_append(GTK_BOX(sidebar), virtual_pairs);
     gtk_box_append(GTK_BOX(sidebar), statistics);
     gtk_box_append(GTK_BOX(sidebar), GTK_WIDGET(state->logging_button));
     gtk_box_append(GTK_BOX(sidebar), GTK_WIDGET(state->log_directory_button));
@@ -1957,8 +2180,16 @@ static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
     }
     quick_save_now(state);
     close_offline_log(state);
-    state->window = NULL;
     sl_serial_session_close(&state->session);
+    g_clear_pointer(&state->connected_port, g_free);
+    if (state->virtual_pairs != NULL) {
+        g_ptr_array_set_size(state->virtual_pairs, 0);
+    }
+    if (state->virtual_pair_window != NULL) {
+        gtk_window_destroy(GTK_WINDOW(state->virtual_pair_window));
+        state->virtual_pair_window = NULL;
+    }
+    state->window = NULL;
 }
 
 static void app_state_free(gpointer data) {
@@ -1971,10 +2202,14 @@ static void app_state_free(gpointer data) {
     if (state->quick_sequence != NULL) {
         g_ptr_array_unref(state->quick_sequence);
     }
+    if (state->virtual_pairs != NULL) {
+        g_ptr_array_unref(state->virtual_pairs);
+    }
     g_free(state->quick_config_path);
     g_free(state->settings_path);
     g_free(state->log_directory);
     g_free(state->log_session_stamp);
+    g_free(state->connected_port);
     g_free(state);
 }
 
@@ -1991,6 +2226,8 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     state->view_mode = VIEW_ASCII;
     state->quick_rows = g_ptr_array_new_with_free_func(quick_row_free);
     state->quick_sequence = g_ptr_array_new();
+    state->virtual_pairs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)sl_virtual_port_pair_destroy);
     state->quick_config_path = g_build_filename(g_get_user_config_dir(), "seriallab",
                                                 "quick-strings.ini", NULL);
     state->settings_path = g_build_filename(g_get_user_config_dir(), "seriallab",
@@ -2000,6 +2237,7 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
                                on_serial_data_ready, state) != 0) {
         g_ptr_array_unref(state->quick_rows);
         g_ptr_array_unref(state->quick_sequence);
+        g_ptr_array_unref(state->virtual_pairs);
         g_free(state->quick_config_path);
         g_free(state->settings_path);
         g_free(state->log_directory);

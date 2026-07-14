@@ -15,6 +15,9 @@ SerialLab 是面向 macOS、Windows 和 Linux 的低占用串口调试工具。�
 
 - 自动枚举串口，并配置 50 bps 至 2 Mbps 波特率、数据位、奇偶校验、停止位和软/硬件流控
 - 在 macOS 上补充扫描 `socat` 等工具创建的 `/dev/ttys*` 伪终端
+- “工具 → 虚拟串口对”可创建、管理和删除相互连通的测试端口
+- macOS/Linux 直接使用 C/POSIX PTY 与内部事件桥接，不依赖 `socat` 或脚本
+- Windows 可调用已安装的 com0com 驱动创建和删除真实虚拟 COM 口
 - 阻塞式后台读取，空闲时不进行忙轮询
 - 单生产者/单消费者无锁环形缓冲区
 - 合并 UI 通知，避免逐字节刷新界面
@@ -115,7 +118,15 @@ ctest --test-dir build-core --output-on-failure
 
 串口线程调用带超时的阻塞读取，数据到达后写入固定容量环形缓冲区。只有从“没有待处理通知”切换到“存在数据”时，才向 GTK 主循环投递一次任务。主线程批量取出当前数据并一次性追加到日志，空闲状态下没有固定帧率刷新定时器。
 
-## macOS 虚拟串口测试
+## 虚拟串口对
+
+在侧栏打开“工具 → 虚拟串口对”，选择“新建串口对”。创建完成后，A 端写入的数据会从 B 端读出，B 端写入的数据也会从 A 端读出；两个端口会立即加入顶部端口列表。删除正在使用的串口对时，SerialLab 会先安全断开当前连接。
+
+macOS 与 Linux 由 SerialLab 进程直接创建两个 PTY，并用低占用的阻塞式桥接线程互通，不执行外部命令，也不依赖脚本。关闭程序时这些 PTY 自动释放。
+
+Windows 本身没有允许普通桌面程序直接创建 COM 设备的用户态 API，因此需要预先安装虚拟串口驱动。当前后端支持 [com0com](https://com0com.sourceforge.net/)；SerialLab 会查找 `setupc.exe`，创建两个自动编号的 COM 口，并且只在本次运行的管理列表中删除自己创建的端口。创建和删除设备通常需要以管理员身份运行。
+
+## macOS 外部 PTY 测试
 
 macOS 的 IOKit 不会枚举 `socat` 创建的 BSD PTY，而且 libserialport 对这类 PTY 的调制解调器状态查询会返回 `ENOTTY`。SerialLab 会额外扫描 `/dev/ttys*`，并在 libserialport 无法打开时自动使用 `termios + poll` 后备通道。
 
@@ -129,7 +140,6 @@ socat -d -d pty,raw,echo=0,mode=660 pty,raw,echo=0,mode=660
 
 ## 下一阶段
 
-- 日志文件异步写入及内存行数上限
 - 多会话和吞吐量统计
 - Linux 打包与多平台 CI
 
