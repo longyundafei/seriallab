@@ -65,6 +65,7 @@ def main() -> int:
     resources.mkdir()
 
     shutil.copy2(project / "packaging/macos/Info.plist", contents / "Info.plist")
+    shutil.copy2(project / "assets/icon/SerialLab.icns", resources / "SerialLab.icns")
     main_binary = macos / "SerialLab"
     shutil.copy2(args.exe, main_binary)
     query_source = Path(shutil.which("gdk-pixbuf-query-loaders") or "")

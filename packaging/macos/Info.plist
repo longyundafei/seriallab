@@ -10,6 +10,8 @@
     <string>SerialLab</string>
     <key>CFBundleIdentifier</key>
     <string>dev.seriallab.app</string>
+    <key>CFBundleIconFile</key>
+    <string>SerialLab.icns</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
