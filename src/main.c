@@ -34,6 +34,7 @@ typedef struct {
     guint connection_hide_source_id;
     gboolean connection_hovered;
     GtkDropDown *port_dropdown;
+    GtkStringList *port_model;
     GtkDropDown *baud_dropdown;
     GtkDropDown *data_bits_dropdown;
     GtkDropDown *parity_dropdown;
@@ -542,35 +543,44 @@ static void on_serial_data_ready(void *user_data) {
 }
 
 static const char *selected_string(GtkDropDown *dropdown) {
-    GtkStringList *model = GTK_STRING_LIST(gtk_drop_down_get_model(dropdown));
-    return gtk_string_list_get_string(model, gtk_drop_down_get_selected(dropdown));
+    GListModel *model = gtk_drop_down_get_model(dropdown);
+    const guint selected = gtk_drop_down_get_selected(dropdown);
+    if (!GTK_IS_STRING_LIST(model) || selected == GTK_INVALID_LIST_POSITION ||
+        selected >= g_list_model_get_n_items(model)) {
+        return NULL;
+    }
+    return gtk_string_list_get_string(GTK_STRING_LIST(model), selected);
 }
 
 static void refresh_ports(AppState *state) {
     const char *selected = selected_string(state->port_dropdown);
     char *preferred = g_strdup(state->connected_port != NULL
                                ? state->connected_port : selected);
-    GtkStringList *model = gtk_string_list_new(NULL);
     GPtrArray *ports = sl_serial_list_ports();
     guint preferred_index = 0;
     gboolean preferred_found = FALSE;
 
+    const guint item_count = ports->len > 0 ? ports->len : 1;
+    const char **items = g_new0(const char *, item_count + 1);
+
     for (guint i = 0; i < ports->len; ++i) {
         const char *port = g_ptr_array_index(ports, i);
-        gtk_string_list_append(model, port);
+        items[i] = port;
         if (preferred != NULL && strcmp(preferred, port) == 0) {
             preferred_index = i;
             preferred_found = TRUE;
         }
     }
-    g_ptr_array_unref(ports);
-    if (g_list_model_get_n_items(G_LIST_MODEL(model)) == 0) {
-        gtk_string_list_append(model, "未发现串口");
+    if (ports->len == 0) {
+        items[0] = "未发现串口";
     }
-    gtk_drop_down_set_model(state->port_dropdown, G_LIST_MODEL(model));
+    gtk_string_list_splice(state->port_model, 0,
+                           g_list_model_get_n_items(G_LIST_MODEL(state->port_model)),
+                           items);
     gtk_drop_down_set_selected(state->port_dropdown,
                                preferred_found ? preferred_index : 0);
-    g_object_unref(model);
+    g_free(items);
+    g_ptr_array_unref(ports);
     g_free(preferred);
 }
 
@@ -1706,7 +1716,9 @@ static GtkWidget *build_topbar(AppState *state) {
     gtk_widget_set_hexpand(brand, TRUE);
     gtk_box_append(GTK_BOX(bar), brand);
 
-    state->port_dropdown = GTK_DROP_DOWN(make_dropdown(ports));
+    state->port_model = gtk_string_list_new(ports);
+    state->port_dropdown = GTK_DROP_DOWN(
+        gtk_drop_down_new(G_LIST_MODEL(g_object_ref(state->port_model)), NULL));
     gtk_widget_set_size_request(GTK_WIDGET(state->port_dropdown), 165, -1);
     gtk_box_append(GTK_BOX(bar), make_field("端口", GTK_WIDGET(state->port_dropdown)));
 
@@ -2326,6 +2338,7 @@ static void app_state_free(gpointer data) {
     if (state->virtual_pairs != NULL) {
         g_ptr_array_unref(state->virtual_pairs);
     }
+    g_clear_object(&state->port_model);
     g_free(state->quick_config_path);
     g_free(state->settings_path);
     g_free(state->log_directory);
