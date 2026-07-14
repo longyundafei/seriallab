@@ -78,6 +78,7 @@ typedef struct {
     GtkBox *virtual_pair_list;
     GtkLabel *virtual_pair_status_label;
     GPtrArray *virtual_pairs;
+    gboolean virtual_pair_busy;
     char *connected_port;
     FILE *log_file;
     char *log_directory;
@@ -120,6 +121,18 @@ static void stop_auto_send(AppState *state);
 static void stop_quick_loop(AppState *state, gboolean add_log);
 static void on_virtual_pair_delete(GtkButton *button, gpointer user_data);
 static void update_virtual_pair_list(AppState *state);
+static void virtual_pair_create_worker(GTask *task, gpointer source_object,
+                                       gpointer task_data,
+                                       GCancellable *cancellable);
+static void virtual_pair_delete_worker(GTask *task, gpointer source_object,
+                                       gpointer task_data,
+                                       GCancellable *cancellable);
+static void on_virtual_pair_create_finished(GObject *source,
+                                            GAsyncResult *result,
+                                            gpointer user_data);
+static void on_virtual_pair_delete_finished(GObject *source,
+                                            GAsyncResult *result,
+                                            gpointer user_data);
 
 enum {
     DISPLAY_MAX_LINES = 20000,
@@ -1780,6 +1793,9 @@ static void rebuild_virtual_pair_list(AppState *state) {
 
 static void on_virtual_pair_delete(GtkButton *button, gpointer user_data) {
     AppState *state = user_data;
+    if (state->virtual_pair_busy) {
+        return;
+    }
     SlVirtualPortPair *pair = g_object_get_data(G_OBJECT(button), "virtual-pair");
     guint index = 0;
     for (; index < state->virtual_pairs->len; ++index) {
@@ -1804,25 +1820,16 @@ static void on_virtual_pair_delete(GtkButton *button, gpointer user_data) {
         append_log(state, "--", "已断开即将删除的虚拟串口");
     }
 
-    char *remove_error = NULL;
-    if (!sl_virtual_port_pair_remove(pair, &remove_error)) {
-        gtk_label_set_text(state->virtual_pair_status_label,
-                           remove_error != NULL ? remove_error : "删除失败");
-        append_log(state, "!!",
-                   remove_error != NULL ? remove_error : "删除虚拟串口对失败");
-        g_free(remove_error);
-        g_free(endpoint_a);
-        g_free(endpoint_b);
-        return;
-    }
-    g_ptr_array_remove_index(state->virtual_pairs, index);
-    update_virtual_pair_list(state);
-    refresh_ports(state);
-    gtk_label_set_text(state->virtual_pair_status_label, "虚拟串口对已删除");
-    char *message = g_strdup_printf("已删除虚拟串口对：%s ↔ %s",
-                                    endpoint_a, endpoint_b);
-    append_log(state, "--", message);
-    g_free(message);
+    state->virtual_pair_busy = TRUE;
+    gtk_widget_set_sensitive(state->virtual_pair_window, FALSE);
+    gtk_label_set_text(state->virtual_pair_status_label, "正在删除虚拟串口对…");
+    g_application_hold(G_APPLICATION(state->application));
+
+    GTask *task = g_task_new(state->application, NULL,
+                             on_virtual_pair_delete_finished, state);
+    g_task_set_task_data(task, pair, NULL);
+    g_task_run_in_thread(task, virtual_pair_delete_worker);
+    g_object_unref(task);
     g_free(endpoint_a);
     g_free(endpoint_b);
 }
@@ -1831,29 +1838,142 @@ static void update_virtual_pair_list(AppState *state) {
     rebuild_virtual_pair_list(state);
 }
 
-static void on_virtual_pair_create(GtkButton *button, gpointer user_data) {
-    (void)button;
-    AppState *state = user_data;
+static GQuark virtual_pair_error_quark(void) {
+    return g_quark_from_static_string("seriallab-virtual-pair-error");
+}
+
+static void virtual_pair_create_worker(GTask *task,
+                                       gpointer source_object,
+                                       gpointer task_data,
+                                       GCancellable *cancellable) {
+    (void)source_object;
+    (void)task_data;
+    (void)cancellable;
     char *error_message = NULL;
     SlVirtualPortPair *pair = sl_virtual_port_pair_create(&error_message);
     if (pair == NULL) {
-        gtk_label_set_text(state->virtual_pair_status_label,
-                           error_message != NULL ? error_message : "创建失败");
-        append_log(state, "!!",
-                   error_message != NULL ? error_message : "创建虚拟串口对失败");
+        g_task_return_new_error(task, virtual_pair_error_quark(), 1, "%s",
+            error_message != NULL ? error_message : "创建虚拟串口对失败");
         g_free(error_message);
         return;
     }
+    g_task_return_pointer(task, pair,
+                          (GDestroyNotify)sl_virtual_port_pair_destroy);
+}
 
-    g_ptr_array_add(state->virtual_pairs, pair);
-    update_virtual_pair_list(state);
-    refresh_ports(state);
-    char *status = g_strdup_printf("已创建：%s ↔ %s",
-        sl_virtual_port_pair_endpoint_a(pair),
-        sl_virtual_port_pair_endpoint_b(pair));
-    gtk_label_set_text(state->virtual_pair_status_label, status);
-    append_log(state, "--", status);
-    g_free(status);
+static void virtual_pair_delete_worker(GTask *task,
+                                       gpointer source_object,
+                                       gpointer task_data,
+                                       GCancellable *cancellable) {
+    (void)source_object;
+    (void)cancellable;
+    char *error_message = NULL;
+    if (!sl_virtual_port_pair_remove(task_data, &error_message)) {
+        g_task_return_new_error(task, virtual_pair_error_quark(), 2, "%s",
+            error_message != NULL ? error_message : "删除虚拟串口对失败");
+        g_free(error_message);
+        return;
+    }
+    g_task_return_boolean(task, TRUE);
+}
+
+static void finish_virtual_pair_operation(AppState *state) {
+    state->virtual_pair_busy = FALSE;
+    if (state->virtual_pair_window != NULL) {
+        gtk_widget_set_sensitive(state->virtual_pair_window, TRUE);
+    }
+    if (state->window == NULL && state->virtual_pairs != NULL) {
+        g_ptr_array_set_size(state->virtual_pairs, 0);
+    }
+    g_application_release(G_APPLICATION(state->application));
+}
+
+static void on_virtual_pair_create_finished(GObject *source,
+                                            GAsyncResult *result,
+                                            gpointer user_data) {
+    (void)source;
+    AppState *state = user_data;
+    GError *error = NULL;
+    SlVirtualPortPair *pair = g_task_propagate_pointer(G_TASK(result), &error);
+    if (state->window == NULL) {
+        if (pair != NULL) {
+            sl_virtual_port_pair_destroy(pair);
+        }
+        g_clear_error(&error);
+        finish_virtual_pair_operation(state);
+        return;
+    }
+
+    if (pair == NULL) {
+        gtk_label_set_text(state->virtual_pair_status_label,
+                           error != NULL ? error->message : "创建失败");
+        append_log(state, "!!",
+                   error != NULL ? error->message : "创建虚拟串口对失败");
+    } else {
+        g_ptr_array_add(state->virtual_pairs, pair);
+        update_virtual_pair_list(state);
+        refresh_ports(state);
+        char *status = g_strdup_printf("已创建：%s ↔ %s",
+            sl_virtual_port_pair_endpoint_a(pair),
+            sl_virtual_port_pair_endpoint_b(pair));
+        gtk_label_set_text(state->virtual_pair_status_label, status);
+        append_log(state, "--", status);
+        g_free(status);
+    }
+    g_clear_error(&error);
+    finish_virtual_pair_operation(state);
+}
+
+static void on_virtual_pair_delete_finished(GObject *source,
+                                            GAsyncResult *result,
+                                            gpointer user_data) {
+    (void)source;
+    AppState *state = user_data;
+    SlVirtualPortPair *pair = g_task_get_task_data(G_TASK(result));
+    GError *error = NULL;
+    const gboolean removed = g_task_propagate_boolean(G_TASK(result), &error);
+    if (removed) {
+        for (guint i = 0; i < state->virtual_pairs->len; ++i) {
+            if (g_ptr_array_index(state->virtual_pairs, i) == pair) {
+                char *message = g_strdup_printf("已删除虚拟串口对：%s ↔ %s",
+                    sl_virtual_port_pair_endpoint_a(pair),
+                    sl_virtual_port_pair_endpoint_b(pair));
+                g_ptr_array_remove_index(state->virtual_pairs, i);
+                if (state->window != NULL) {
+                    update_virtual_pair_list(state);
+                    refresh_ports(state);
+                    gtk_label_set_text(state->virtual_pair_status_label,
+                                       "虚拟串口对已删除");
+                    append_log(state, "--", message);
+                }
+                g_free(message);
+                break;
+            }
+        }
+    } else if (state->window != NULL) {
+        gtk_label_set_text(state->virtual_pair_status_label,
+                           error != NULL ? error->message : "删除失败");
+        append_log(state, "!!",
+                   error != NULL ? error->message : "删除虚拟串口对失败");
+    }
+    g_clear_error(&error);
+    finish_virtual_pair_operation(state);
+}
+
+static void on_virtual_pair_create(GtkButton *button, gpointer user_data) {
+    (void)button;
+    AppState *state = user_data;
+    if (state->virtual_pair_busy) {
+        return;
+    }
+    state->virtual_pair_busy = TRUE;
+    gtk_widget_set_sensitive(state->virtual_pair_window, FALSE);
+    gtk_label_set_text(state->virtual_pair_status_label, "正在创建虚拟串口对…");
+    g_application_hold(G_APPLICATION(state->application));
+    GTask *task = g_task_new(state->application, NULL,
+                             on_virtual_pair_create_finished, state);
+    g_task_run_in_thread(task, virtual_pair_create_worker);
+    g_object_unref(task);
 }
 
 static GtkWidget *build_virtual_pair_window(AppState *state) {
@@ -1889,14 +2009,15 @@ static GtkWidget *build_virtual_pair_window(AppState *state) {
     gtk_box_append(GTK_BOX(header), create_button);
     gtk_box_append(GTK_BOX(root), header);
 
-    char *backend_reason = NULL;
-    const gboolean backend_available =
-        sl_virtual_port_pair_backend_available(&backend_reason);
+#ifdef _WIN32
+    const char *initial_status = "准备就绪；点击新建时将在后台检测 com0com";
+#else
+    const char *initial_status = "准备就绪";
+#endif
     state->virtual_pair_status_label = GTK_LABEL(
-        make_label(backend_available ? "准备就绪" : backend_reason, NULL, 0.0f));
+        make_label(initial_status, NULL, 0.0f));
     gtk_label_set_wrap(state->virtual_pair_status_label, TRUE);
     gtk_box_append(GTK_BOX(root), GTK_WIDGET(state->virtual_pair_status_label));
-    g_free(backend_reason);
 
     GtkWidget *scroll = gtk_scrolled_window_new();
     gtk_widget_set_vexpand(scroll, TRUE);
@@ -2182,7 +2303,7 @@ static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
     close_offline_log(state);
     sl_serial_session_close(&state->session);
     g_clear_pointer(&state->connected_port, g_free);
-    if (state->virtual_pairs != NULL) {
+    if (state->virtual_pairs != NULL && !state->virtual_pair_busy) {
         g_ptr_array_set_size(state->virtual_pairs, 0);
     }
     if (state->virtual_pair_window != NULL) {

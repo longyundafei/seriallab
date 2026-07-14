@@ -4,6 +4,7 @@
 
 #include "serial/virtual_port_pair.h"
 
+#include <gio/gio.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -79,6 +80,27 @@ static char *find_setupc(void) {
     return NULL;
 }
 
+typedef struct {
+    GMutex mutex;
+    GCond condition;
+    gboolean finished;
+    GCancellable *cancellable;
+} SetupTimeout;
+
+static gpointer setup_timeout_thread(gpointer data) {
+    SetupTimeout *watch = data;
+    const gint64 deadline = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&watch->mutex);
+    while (!watch->finished) {
+        if (!g_cond_wait_until(&watch->condition, &watch->mutex, deadline)) {
+            g_cancellable_cancel(watch->cancellable);
+            break;
+        }
+    }
+    g_mutex_unlock(&watch->mutex);
+    return NULL;
+}
+
 static gboolean run_setupc(const char *setupc_path,
                            const char *const *arguments,
                            char **standard_output,
@@ -90,29 +112,69 @@ static gboolean run_setupc(const char *setupc_path,
     }
     g_ptr_array_add(argv, NULL);
 
+    GError *error = NULL;
+    GSubprocess *process = g_subprocess_newv(
+        (const char *const *)argv->pdata,
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
+        &error);
+    g_ptr_array_unref(argv);
+    if (process == NULL) {
+        if (error_message != NULL) {
+            *error_message = g_strdup_printf(
+                "无法启动 com0com：%s。请确认驱动已安装，并以管理员身份运行 SerialLab。",
+                error != NULL ? error->message : "未知错误");
+        }
+        g_clear_error(&error);
+        return FALSE;
+    }
+
     char *output = NULL;
     char *standard_error = NULL;
-    int exit_status = 0;
-    GError *error = NULL;
-    const gboolean spawned = g_spawn_sync(NULL, (char **)argv->pdata, NULL,
-                                           G_SPAWN_DEFAULT, NULL, NULL,
-                                           &output, &standard_error,
-                                           &exit_status, &error);
-    g_ptr_array_unref(argv);
-    if (!spawned || !g_spawn_check_wait_status(exit_status, &error)) {
+    GCancellable *cancellable = g_cancellable_new();
+    SetupTimeout timeout;
+    g_mutex_init(&timeout.mutex);
+    g_cond_init(&timeout.condition);
+    timeout.finished = FALSE;
+    timeout.cancellable = cancellable;
+
+    GThread *timeout_thread = g_thread_new("setupc-timeout",
+                                           setup_timeout_thread, &timeout);
+    const gboolean communicated = g_subprocess_communicate_utf8(
+        process, NULL, cancellable, &output, &standard_error, &error);
+    g_mutex_lock(&timeout.mutex);
+    timeout.finished = TRUE;
+    g_cond_signal(&timeout.condition);
+    g_mutex_unlock(&timeout.mutex);
+    g_thread_join(timeout_thread);
+    const gboolean timed_out = g_cancellable_is_cancelled(cancellable);
+    if (timed_out) {
+        g_subprocess_force_exit(process);
+    }
+    g_object_unref(cancellable);
+    g_cond_clear(&timeout.condition);
+    g_mutex_clear(&timeout.mutex);
+
+    const gboolean succeeded = communicated && !timed_out &&
+        g_subprocess_get_successful(process);
+    if (!succeeded) {
         if (error_message != NULL) {
-            const char *detail = standard_error != NULL && *standard_error != '\0'
-                ? standard_error : (error != NULL ? error->message : "未知错误");
-            *error_message = g_strdup_printf("com0com 操作失败：%s。请确认驱动已安装，并以管理员身份运行 SerialLab。",
-                                             detail);
+            const char *detail = timed_out ? "操作超过 15 秒，已终止"
+                : (standard_error != NULL && *standard_error != '\0'
+                    ? standard_error
+                    : (error != NULL ? error->message : "未知错误"));
+            *error_message = g_strdup_printf(
+                "com0com 操作失败：%s。请确认驱动已安装，并以管理员身份运行 SerialLab。",
+                detail);
         }
         g_clear_error(&error);
         g_free(output);
         g_free(standard_error);
+        g_object_unref(process);
         return FALSE;
     }
     g_clear_error(&error);
     g_free(standard_error);
+    g_object_unref(process);
     if (standard_output != NULL) {
         *standard_output = output;
     } else {
