@@ -1,0 +1,8 @@
+/build/
+/build-*/
+/dist/
+/third_party/
+/.cache/
+__pycache__/
+*.pyc
+.DS_Store
