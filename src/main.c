@@ -47,6 +47,15 @@ typedef struct {
     GtkTextMark *log_end_mark;
     GtkTextTag *timestamp_tag;
     GtkTextTag *direction_tag;
+    GtkTextTag *rx_content_tag;
+    GtkTextTag *tx_content_tag;
+    GtkTextTag *status_content_tag;
+    GtkTextTag *error_content_tag;
+    GtkLabel *rx_stat_label;
+    GtkLabel *tx_stat_label;
+    GtkLabel *line_stat_label;
+    guint64 rx_bytes;
+    guint64 tx_bytes;
     GtkToggleButton *auto_scroll;
     GtkToggleButton *show_timestamp;
     GtkToggleButton *show_direction;
@@ -190,42 +199,86 @@ static void configure_macos_bundle(void) {
 }
 #endif
 
-static const char *APP_CSS =
-    "* { font-family: 'SF Pro Text', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif; font-size: 11px; }"
-    "window { background: @theme_bg_color; color: @theme_fg_color; }"
-    "button, entry, dropdown > button, spinbutton { min-height: 29px; border-radius: 6px; }"
-    "button { padding: 0 9px; font-weight: 600; }"
-    "entry { padding: 0 8px; }"
-    "dropdown > button { padding: 0 8px; }"
-    ".virtual-pair-row { background: alpha(@theme_base_color, 0.72); border: 1px solid @borders; border-radius: 8px; padding: 9px; }"
-    ".port-path { font-family: 'SF Mono', 'Cascadia Mono', 'Noto Sans Mono', monospace; font-size: 10px; }"
-    ".topbar { background: @theme_base_color; border-bottom: 1px solid @borders; padding: 9px 12px; }"
-    ".connection-hotspot { min-height: 7px; padding: 0; border: 0; border-radius: 0; background: transparent; }"
-    ".connected-shell .connection-hotspot { background: @theme_selected_bg_color; opacity: 0.22; }"
-    ".brand { font-weight: 700; font-size: 15px; letter-spacing: 0.3px; }"
-    ".sidebar { background: shade(@theme_bg_color, 0.96); border-right: 1px solid @borders; padding: 9px 8px; }"
-    ".section-title { color: @theme_unfocused_fg_color; font-size: 10px; font-weight: 700; letter-spacing: 0.3px; }"
-    ".monitor-toolbar { background: @theme_base_color; border-bottom: 1px solid @borders; padding: 7px 10px; }"
-    ".settings-strip { background: shade(@theme_base_color, 0.98); border-bottom: 1px solid @borders; padding: 5px 10px; }"
-    ".monitor { background: #171a20; color: #dce2ea; font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', 'Noto Sans Mono CJK SC', monospace; font-size: 11px; padding: 12px; }"
-    ".composer { background: @theme_base_color; border-top: 1px solid @borders; padding: 9px 12px 10px; }"
-    ".composer-title { font-size: 12px; font-weight: 700; }"
-    ".send-entry { min-height: 35px; font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', monospace; }"
-    ".send-action { min-width: 74px; min-height: 35px; }"
-    ".send-panel { background: shade(@theme_base_color, 0.98); border: 1px solid @borders; border-radius: 8px; padding: 8px 10px; }"
-    ".panel-title { font-size: 10px; font-weight: 700; color: @theme_unfocused_fg_color; }"
-    ".primary-button { background: @theme_selected_bg_color; color: @theme_selected_fg_color; border-color: transparent; }"
-    ".primary-button:hover { background: shade(@theme_selected_bg_color, 1.08); }"
-    ".chip { min-height: 25px; border-radius: 13px; padding: 0 7px; }"
-    ".chip:checked { background: @theme_selected_bg_color; color: @theme_selected_fg_color; border-color: transparent; }"
-    ".statusbar { background: @theme_base_color; border-top: 1px solid @borders; padding: 6px 10px; color: @theme_unfocused_fg_color; }"
-    ".quick-panel { background: @theme_base_color; border-left: 1px solid @borders; padding: 10px; }"
-    ".quick-header { padding-bottom: 4px; }"
+static const char *APP_CSS_BASE =
+    "* { font-family: 'SF Pro Text', 'PingFang SC', 'Segoe UI Variable Text', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif; font-size: 10px; color: #c8d1dc; }"
+    "window, window.background { background: #08131f; color: #c8d1dc; }"
+    "button, entry, dropdown > button, spinbutton { min-height: 27px; border-radius: 5px; border: 1px solid #273848; background: #111f2c; color: #d5dde6; box-shadow: none; }"
+    "button { padding: 0 8px; font-weight: 600; }"
+    "button:hover { background: #172b3c; border-color: #385269; }"
+    "button:disabled { opacity: 0.42; }"
+    "entry { padding: 0 8px; caret-color: #50a7ff; }"
+    "entry:focus, dropdown > button:focus { border-color: #3b82d0; box-shadow: 0 0 0 1px #3b82d0; }"
+    "dropdown > button { padding: 0 7px; }"
+    "popover { background: transparent; color: #d5dde6; }"
+    "popover > contents, popover contents { background: #132331; color: #d5dde6; border: 1px solid #31485d; border-radius: 6px; }"
+    "popover listview, popover list, popover .view { background: #132331; color: #d5dde6; }"
+    "popover listview row, popover list row { min-height: 27px; padding: 1px 7px; background: #132331; color: #d5dde6; }"
+    "popover listview row label, popover list row label { color: #d5dde6; }"
+    "popover listview row:hover, popover list row:hover { background: #1a3244; }"
+    "popover listview row:selected, popover list row:selected { background: #20537b; color: #f4f8fc; }"
+    "popover listview row:selected label, popover list row:selected label { color: #f4f8fc; }"
+    "scrollbar slider { background: #33495d; min-width: 5px; min-height: 5px; border-radius: 3px; }"
+    ".app-header { min-height: 42px; background: #0a1622; border-bottom: 1px solid #233342; padding: 5px 12px; }"
+    ".brand { color: #f3f7fb; font-weight: 700; font-size: 14px; letter-spacing: 0.2px; }"
+    ".brand-icon { color: #42a5ff; }"
+    ".topbar { background: #0d1a26; border-bottom: 1px solid #263847; padding: 7px 12px; }"
+    ".connection-hotspot { min-width: 360px; min-height: 29px; padding: 0 12px; background: #0d1b28; border-color: #263949; border-radius: 7px; }"
+    ".connected-shell .connection-hotspot { color: #7fda67; border-color: #31523c; }"
+    ".virtual-pair-row { background: #101e2a; border: 1px solid #293d4e; border-radius: 6px; padding: 8px; }"
+    ".port-path { font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', 'Noto Sans Mono', monospace; font-size: 9px; color: #8fa6ba; }"
+    ".sidebar { min-width: 68px; background: #0a1622; border-right: 1px solid #233342; padding: 8px 6px; }"
+    ".nav-button { min-width: 56px; min-height: 54px; padding: 5px 3px; border-color: transparent; background: transparent; border-radius: 7px; font-weight: 500; }"
+    ".nav-button:hover { background: #112332; }"
+    ".nav-button:checked, .nav-selected { color: #57adff; background: #11283a; border-left: 2px solid #4da5ff; }"
+    ".nav-label { font-size: 9px; }"
+    ".section-title { color: #8395a5; font-size: 9px; font-weight: 700; letter-spacing: 0.25px; }";
+
+static const char *APP_CSS_WINDOW_CONTROLS =
+    ".window-control { min-width: 34px; min-height: 27px; padding: 0; background: #101f2c; color: #aebdca; border: 1px solid #2a3e4e; border-radius: 6px; box-shadow: none; }"
+    ".window-control image { color: #aebdca; -gtk-icon-shadow: none; }"
+    ".window-control:hover { color: #ffffff; box-shadow: inset 0 0 0 1px currentColor; }"
+    ".window-control:hover image { color: #ffffff; -gtk-icon-shadow: 0 1px #142433; }"
+    ".window-close:hover { background: #c94852; border-color: #f07a82; }"
+    ".window-minimize:hover { background: #b88027; border-color: #efbd5d; }"
+    ".window-maximize:hover { background: #27875a; border-color: #63c993; }"
+    ".window-control:active { background: #1d4a6d; border-color: #98cff8; }"
+    "headerbar windowcontrols button.titlebutton { min-width: 34px; min-height: 27px; padding: 0; background-color: #101f2c; color: #9fb1c1; border: 1px solid #2a3e4e; border-radius: 6px; box-shadow: none; }"
+    "windowcontrols button.titlebutton image { color: #9fb1c1; -gtk-icon-shadow: none; }"
+    "headerbar windowcontrols button.titlebutton:hover { background-color: #285f8c; color: #ffffff; border-color: #74bdf5; box-shadow: inset 0 0 0 1px #74bdf5; }"
+    "headerbar windowcontrols button.titlebutton:hover image { color: #ffffff; -gtk-icon-shadow: 0 1px #173149; }"
+    "headerbar windowcontrols button.titlebutton.close:hover { background-color: #c94852; border-color: #f07a82; box-shadow: inset 0 0 0 1px #f07a82; }"
+    "headerbar windowcontrols button.titlebutton.minimize:hover { background-color: #b88027; border-color: #efbd5d; box-shadow: inset 0 0 0 1px #efbd5d; }"
+    "headerbar windowcontrols button.titlebutton.maximize:hover { background-color: #27875a; border-color: #63c993; box-shadow: inset 0 0 0 1px #63c993; }"
+    "headerbar windowcontrols button.titlebutton:active { background-color: #1d4a6d; border-color: #98cff8; box-shadow: inset 0 0 0 1px #98cff8; }";
+
+static const char *APP_CSS_WORKSPACE =
+    ".monitor-toolbar { min-height: 36px; background: #0b1824; border-bottom: 1px solid #263847; padding: 4px 12px; }"
+    ".stat-label { color: #b7c4d0; font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', monospace; font-size: 10px; }"
+    ".rx-stat { color: #83dc69; }"
+    ".tx-stat { color: #5ca6ff; }"
+    ".column-header { background: #101e2a; border-bottom: 1px solid #213545; padding: 5px 14px; color: #90a1b1; }"
+    ".settings-strip { background: #0e1c28; border-bottom: 1px solid #273a49; padding: 5px 10px; }"
+    ".monitor-frame { margin: 0; border: 1px solid #273b4c; border-radius: 6px; background: #07131e; }"
+    ".monitor { background: #07131e; color: #c8d4df; font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', 'Noto Sans Mono CJK SC', monospace; font-size: 10px; padding: 10px 14px; }"
+    ".composer { background: #0b1824; border-top: 1px solid #273a49; padding: 6px 10px; }"
+    ".composer-title { color: #e1e7ed; font-size: 11px; font-weight: 700; }"
+    ".send-entry { min-height: 30px; font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', monospace; background: #0d1b28; }"
+    ".send-action { min-width: 78px; min-height: 30px; }"
+    ".send-panel { background: #101e2a; border: 1px solid #2a4051; border-radius: 6px; padding: 7px 9px; }"
+    ".panel-title { font-size: 9px; font-weight: 700; color: #8295a6; }"
+    ".primary-button { background: #2e7dd7; color: #f7fbff; border-color: #438fdc; }"
+    ".primary-button:hover { background: #388ce9; }"
+    ".chip { min-height: 24px; border-radius: 5px; padding: 0 7px; background: #101f2c; }"
+    ".chip:checked { background: #163a57; color: #68b7ff; border-color: #2e78b4; }"
+    ".statusbar { min-height: 24px; background: #0a1622; border-top: 1px solid #233342; padding: 3px 10px; color: #8192a1; }"
+    ".quick-panel { min-height: 208px; background: #0c1925; border-top: 1px solid #2a3d4d; padding: 7px 10px; }"
+    ".quick-header { padding-bottom: 3px; }"
     ".quick-row { background: transparent; padding: 1px 0; }"
-    ".quick-index { min-width: 24px; color: @theme_unfocused_fg_color; font-weight: 700; }"
+    ".quick-index { min-width: 24px; color: #8698a8; font-weight: 700; }"
     ".quick-payload { font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', monospace; }"
-    ".icon-button { min-width: 30px; padding: 0; }"
-    ".connected { color: @success_color; font-weight: 700; }";
+    ".icon-button { min-width: 28px; padding: 0; }"
+    ".connected { color: #83dc69; font-weight: 700; }"
+    ".danger { color: #ff7f86; }";
 
 static GtkWidget *make_label(const char *text, const char *css_class, float alignment) {
     GtkWidget *label = gtk_label_new(text);
@@ -247,6 +300,24 @@ static GtkWidget *make_field(const char *label_text, GtkWidget *control) {
     gtk_box_append(GTK_BOX(box), make_label(label_text, "section-title", 0.0f));
     gtk_box_append(GTK_BOX(box), control);
     return box;
+}
+
+static GtkWidget *make_nav_content(const char *icon_name, const char *text) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
+    GtkWidget *icon = gtk_image_new_from_icon_name(icon_name);
+    gtk_image_set_pixel_size(GTK_IMAGE(icon), 17);
+    gtk_box_append(GTK_BOX(box), icon);
+    GtkWidget *label = make_label(text, "nav-label", 0.5f);
+    gtk_box_append(GTK_BOX(box), label);
+    return box;
+}
+
+static GtkWidget *make_nav_button(const char *icon_name, const char *text) {
+    GtkWidget *button = gtk_button_new();
+    gtk_widget_add_css_class(button, "nav-button");
+    gtk_button_set_child(GTK_BUTTON(button), make_nav_content(icon_name, text));
+    return button;
 }
 
 static char *application_directory(void) {
@@ -431,6 +502,26 @@ static void trim_display_lines(AppState *state) {
     gtk_text_buffer_delete(state->log_buffer, &start, &end);
 }
 
+static void update_monitor_stats(AppState *state) {
+    if (state->rx_stat_label == NULL || state->tx_stat_label == NULL ||
+        state->line_stat_label == NULL || state->log_buffer == NULL) {
+        return;
+    }
+    char rx_text[64];
+    char tx_text[64];
+    char line_text[64];
+    snprintf(rx_text, sizeof(rx_text), "RX  %" G_GUINT64_FORMAT "  (%.2f MB)",
+             state->rx_bytes, (double)state->rx_bytes / (1024.0 * 1024.0));
+    snprintf(tx_text, sizeof(tx_text), "TX  %" G_GUINT64_FORMAT "  (%.2f MB)",
+             state->tx_bytes, (double)state->tx_bytes / (1024.0 * 1024.0));
+    snprintf(line_text, sizeof(line_text), "行数  %d / %d",
+             MAX(gtk_text_buffer_get_line_count(state->log_buffer) - 1, 0),
+             DISPLAY_MAX_LINES);
+    gtk_label_set_text(state->rx_stat_label, rx_text);
+    gtk_label_set_text(state->tx_stat_label, tx_text);
+    gtk_label_set_text(state->line_stat_label, line_text);
+}
+
 static void append_log(AppState *state, const char *direction, const char *content) {
     GtkTextIter end;
     char timestamp[24];
@@ -477,9 +568,19 @@ static void append_log(AppState *state, const char *direction, const char *conte
                                      state->timestamp_tag, NULL);
     gtk_text_buffer_insert_with_tags(state->log_buffer, &end, direction_field, -1,
                                      state->direction_tag, NULL);
-    gtk_text_buffer_insert(state->log_buffer, &end, content, -1);
+    GtkTextTag *content_tag = state->status_content_tag;
+    if (g_strcmp0(direction, "RX") == 0) {
+        content_tag = state->rx_content_tag;
+    } else if (g_strcmp0(direction, "TX") == 0) {
+        content_tag = state->tx_content_tag;
+    } else if (g_strcmp0(direction, "!!") == 0) {
+        content_tag = state->error_content_tag;
+    }
+    gtk_text_buffer_insert_with_tags(state->log_buffer, &end, content, -1,
+                                     content_tag, NULL);
     gtk_text_buffer_insert(state->log_buffer, &end, "\n", 1);
     trim_display_lines(state);
+    update_monitor_stats(state);
     if (state->auto_scroll != NULL &&
         gtk_toggle_button_get_active(state->auto_scroll)) {
         gtk_text_view_scroll_mark_onscreen(state->log_view, state->log_end_mark);
@@ -530,6 +631,7 @@ static gboolean drain_receive_buffer(gpointer user_data) {
     }
 
     while ((count = sl_serial_session_read(&state->session, data, sizeof(data))) > 0) {
+        state->rx_bytes += count;
         char *formatted = format_received(data, count, state->view_mode);
         append_log(state, "RX", formatted);
         g_free(formatted);
@@ -637,6 +739,9 @@ static void on_connection_hotspot_clicked(GtkButton *button, gpointer user_data)
 static void set_connection_ui(AppState *state, gboolean connected) {
     gtk_button_set_label(state->connect_button, connected ? "断开" : "连接");
     gtk_label_set_text(state->connection_label, connected ? "● 已连接" : "○ 未连接");
+    gtk_button_set_label(GTK_BUTTON(state->connection_hotspot),
+                         connected ? "● 已连接  ·  移入显示连接设置 ⌄"
+                                   : "○ 未连接  ·  配置串口 ⌄");
     if (connected) {
         gtk_widget_add_css_class(GTK_WIDGET(state->connection_label), "connected");
     } else {
@@ -648,7 +753,6 @@ static void set_connection_ui(AppState *state, gboolean connected) {
     gtk_widget_set_sensitive(GTK_WIDGET(state->parity_dropdown), !connected);
     gtk_widget_set_sensitive(GTK_WIDGET(state->stop_bits_dropdown), !connected);
     gtk_widget_set_sensitive(GTK_WIDGET(state->flow_control_dropdown), !connected);
-    gtk_widget_set_visible(state->connection_hotspot, connected);
     if (connected) {
         gtk_widget_add_css_class(state->connection_shell, "connected-shell");
         schedule_connection_hide(state);
@@ -701,6 +805,12 @@ static void on_connect_clicked(GtkButton *button, gpointer user_data) {
         g_free(state->connected_port);
         state->connected_port = g_strdup(port_name);
         set_connection_ui(state, TRUE);
+        char summary[320];
+        static const char parity_summary_codes[] = {'N', 'E', 'O'};
+        snprintf(summary, sizeof(summary), "● 已连接    %s    %s    %d%c%d    ⌄",
+                 port_name, baud_text, config.data_bits,
+                 parity_summary_codes[config.parity], config.stop_bits);
+        gtk_button_set_label(GTK_BUTTON(state->connection_hotspot), summary);
         char message[256];
         static const char parity_codes[] = {'N', 'E', 'O'};
         const char *flow_text = selected_string(state->flow_control_dropdown);
@@ -802,6 +912,7 @@ static gboolean send_payload_bytes(AppState *state, const uint8_t *bytes, size_t
 
     gboolean succeeded = FALSE;
     if (length > 0 && sl_serial_session_write(&state->session, bytes, length) >= 0) {
+        state->tx_bytes += length;
         char *formatted = format_received(bytes, length, state->view_mode);
         append_log(state, "TX", formatted);
         g_free(formatted);
@@ -944,6 +1055,7 @@ static void on_clear_clicked(GtkButton *button, gpointer user_data) {
     (void)button;
     AppState *state = user_data;
     gtk_text_buffer_set_text(state->log_buffer, "", -1);
+    update_monitor_stats(state);
 }
 
 static void on_metadata_toggled(GtkToggleButton *button, gpointer user_data) {
@@ -989,8 +1101,12 @@ static void quick_update_indices(AppState *state) {
         gtk_widget_set_tooltip_text(GTK_WIDGET(row->send_button), tooltip);
         g_free(tooltip);
     }
-    char count[32];
-    snprintf(count, sizeof(count), "%u / 99", state->quick_rows->len);
+    char count[48];
+    const gboolean running = state->quick_loop_source_id != 0 ||
+                             (state->quick_sequence != NULL &&
+                              state->quick_sequence->len > 0);
+    snprintf(count, sizeof(count), "%s  ·  %u / 99",
+             running ? "发送中" : "已停止", state->quick_rows->len);
     gtk_label_set_text(state->quick_count_label, count);
     gtk_widget_set_sensitive(GTK_WIDGET(state->quick_add_button),
                              state->quick_rows->len < 99);
@@ -1422,6 +1538,7 @@ static void on_quick_loop_clicked(GtkButton *button, gpointer user_data) {
     snprintf(message, sizeof(message), "多条命令循环发送已启动，共 %u 条",
              state->quick_sequence->len);
     append_log(state, "--", message);
+    quick_update_indices(state);
     schedule_quick_loop_next(state);
 }
 
@@ -1529,14 +1646,14 @@ static void quick_load_config(AppState *state) {
 static GtkWidget *build_quick_panel(AppState *state) {
     GtkWidget *panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(panel, "quick-panel");
-    gtk_widget_set_size_request(panel, 580, -1);
+    gtk_widget_set_size_request(panel, -1, 184);
 
     GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     gtk_widget_add_css_class(header, "quick-header");
     GtkWidget *title = make_label("多条字符串发送", "composer-title", 0.0f);
     gtk_widget_set_hexpand(title, TRUE);
     gtk_box_append(GTK_BOX(header), title);
-    state->quick_count_label = GTK_LABEL(make_label("0 / 99", "panel-title", 1.0f));
+    state->quick_count_label = GTK_LABEL(make_label("已停止  ·  0 / 99", "panel-title", 1.0f));
     gtk_box_append(GTK_BOX(header), GTK_WIDGET(state->quick_count_label));
     state->quick_loop_button = GTK_BUTTON(gtk_button_new_with_label("循环发送"));
     gtk_widget_add_css_class(GTK_WIDGET(state->quick_loop_button), "primary-button");
@@ -1582,7 +1699,8 @@ static GtkWidget *build_quick_panel(AppState *state) {
     gtk_box_append(GTK_BOX(panel), columns);
 
     GtkWidget *scroll = gtk_scrolled_window_new();
-    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_widget_set_vexpand(scroll, FALSE);
+    gtk_widget_set_size_request(scroll, -1, 128);
     state->quick_list = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 3));
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(state->quick_list));
     gtk_box_append(GTK_BOX(panel), scroll);
@@ -1712,14 +1830,15 @@ static GtkWidget *build_topbar(AppState *state) {
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(bar, "topbar");
 
-    GtkWidget *brand = make_label("SerialLab", "brand", 0.0f);
-    gtk_widget_set_hexpand(brand, TRUE);
-    gtk_box_append(GTK_BOX(bar), brand);
+    GtkWidget *settings_title = make_label("连接设置", "composer-title", 0.0f);
+    gtk_widget_set_margin_end(settings_title, 8);
+    gtk_box_append(GTK_BOX(bar), settings_title);
 
     state->port_model = gtk_string_list_new(ports);
     state->port_dropdown = GTK_DROP_DOWN(
         gtk_drop_down_new(G_LIST_MODEL(g_object_ref(state->port_model)), NULL));
-    gtk_widget_set_size_request(GTK_WIDGET(state->port_dropdown), 165, -1);
+    gtk_widget_set_hexpand(GTK_WIDGET(state->port_dropdown), TRUE);
+    gtk_widget_set_size_request(GTK_WIDGET(state->port_dropdown), 240, -1);
     gtk_box_append(GTK_BOX(bar), make_field("端口", GTK_WIDGET(state->port_dropdown)));
 
     state->baud_dropdown = GTK_DROP_DOWN(make_dropdown(baud_rates));
@@ -2053,29 +2172,31 @@ static void on_virtual_pair_manager_clicked(GtkButton *button, gpointer user_dat
 }
 
 static GtkWidget *build_sidebar(AppState *state) {
-    GtkWidget *sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_add_css_class(sidebar, "sidebar");
-    gtk_widget_set_size_request(sidebar, 155, -1);
+    gtk_widget_set_size_request(sidebar, 70, -1);
 
-    gtk_box_append(GTK_BOX(sidebar), make_label("会话", "section-title", 0.0f));
-    GtkWidget *session_button = gtk_button_new_with_label("● 当前串口");
-    gtk_widget_add_css_class(session_button, "flat");
+    GtkWidget *session_button = make_nav_button("view-reveal-symbolic", "监视");
+    gtk_widget_add_css_class(session_button, "nav-selected");
     gtk_box_append(GTK_BOX(sidebar), session_button);
-    gtk_box_append(GTK_BOX(sidebar), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-    gtk_box_append(GTK_BOX(sidebar), make_label("工具", "section-title", 0.0f));
-    state->quick_panel_toggle = GTK_TOGGLE_BUTTON(
-        gtk_toggle_button_new_with_label("多条字符串发送"));
-    GtkWidget *statistics = gtk_button_new_with_label("数据统计");
-    GtkWidget *virtual_pairs = gtk_button_new_with_label("虚拟串口对");
-    state->logging_button = GTK_TOGGLE_BUTTON(
-        gtk_toggle_button_new_with_label("开始日志记录"));
+
+    GtkWidget *send_focus = make_nav_button("media-playback-start-symbolic", "发送");
+    g_signal_connect_swapped(send_focus, "clicked",
+                             G_CALLBACK(gtk_widget_grab_focus), state->send_entry);
+    gtk_box_append(GTK_BOX(sidebar), send_focus);
+
+    state->quick_panel_toggle = GTK_TOGGLE_BUTTON(gtk_toggle_button_new());
+    gtk_widget_add_css_class(GTK_WIDGET(state->quick_panel_toggle), "nav-button");
+    gtk_button_set_child(GTK_BUTTON(state->quick_panel_toggle),
+                         make_nav_content("view-list-symbolic", "多发"));
+    GtkWidget *virtual_pairs = make_nav_button("network-server-symbolic", "虚拟串口");
+    GtkWidget *statistics = make_nav_button("view-grid-symbolic", "统计");
+    state->logging_button = GTK_TOGGLE_BUTTON(gtk_toggle_button_new());
+    gtk_widget_add_css_class(GTK_WIDGET(state->logging_button), "nav-button");
+    gtk_button_set_child(GTK_BUTTON(state->logging_button),
+                         make_nav_content("folder-download-symbolic", "日志"));
     state->log_directory_button = GTK_BUTTON(
-        gtk_button_new_with_label("选择日志目录"));
-    gtk_widget_add_css_class(GTK_WIDGET(state->quick_panel_toggle), "flat");
-    gtk_widget_add_css_class(statistics, "flat");
-    gtk_widget_add_css_class(virtual_pairs, "flat");
-    gtk_widget_add_css_class(GTK_WIDGET(state->logging_button), "flat");
-    gtk_widget_add_css_class(GTK_WIDGET(state->log_directory_button), "flat");
+        make_nav_button("folder-symbolic", "目录"));
     g_signal_connect(state->quick_panel_toggle, "toggled",
                      G_CALLBACK(on_quick_panel_toggled), state);
     g_signal_connect(virtual_pairs, "clicked",
@@ -2094,7 +2215,7 @@ static GtkWidget *build_sidebar(AppState *state) {
     GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_vexpand(spacer, TRUE);
     gtk_box_append(GTK_BOX(sidebar), spacer);
-    GtkWidget *refresh = gtk_button_new_with_label("刷新端口");
+    GtkWidget *refresh = make_nav_button("view-refresh-symbolic", "刷新");
     g_signal_connect(refresh, "clicked", G_CALLBACK(on_refresh_clicked), state);
     gtk_box_append(GTK_BOX(sidebar), refresh);
     return sidebar;
@@ -2105,17 +2226,27 @@ static GtkWidget *build_monitor(AppState *state) {
     gtk_widget_set_hexpand(area, TRUE);
     gtk_widget_set_vexpand(area, TRUE);
 
-    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
     gtk_widget_add_css_class(toolbar, "monitor-toolbar");
-    GtkWidget *title = make_label("数据监视器", NULL, 0.0f);
-    gtk_widget_set_hexpand(title, TRUE);
-    gtk_box_append(GTK_BOX(toolbar), title);
+    state->rx_stat_label = GTK_LABEL(make_label("RX  0  (0.00 MB)", "stat-label", 0.0f));
+    gtk_widget_add_css_class(GTK_WIDGET(state->rx_stat_label), "rx-stat");
+    state->tx_stat_label = GTK_LABEL(make_label("TX  0  (0.00 MB)", "stat-label", 0.0f));
+    gtk_widget_add_css_class(GTK_WIDGET(state->tx_stat_label), "tx-stat");
+    state->line_stat_label = GTK_LABEL(make_label("行数  0 / 20000", "stat-label", 0.0f));
+    gtk_box_append(GTK_BOX(toolbar), GTK_WIDGET(state->rx_stat_label));
+    gtk_box_append(GTK_BOX(toolbar), GTK_WIDGET(state->tx_stat_label));
+    gtk_box_append(GTK_BOX(toolbar), GTK_WIDGET(state->line_stat_label));
+    gtk_box_append(GTK_BOX(toolbar), make_label("日志  已停止", "stat-label", 0.0f));
+
+    GtkWidget *toolbar_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(toolbar_spacer, TRUE);
+    gtk_box_append(GTK_BOX(toolbar), toolbar_spacer);
 
     GtkWidget *display_revealer = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(display_revealer),
                                      GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
     gtk_revealer_set_transition_duration(GTK_REVEALER(display_revealer), 180);
-    GtkWidget *display_toggle = gtk_toggle_button_new_with_label("显示设置");
+    GtkWidget *display_toggle = gtk_toggle_button_new_with_label("显示");
     gtk_widget_add_css_class(display_toggle, "chip");
     g_object_set_data(G_OBJECT(display_toggle), "settings-name", "显示设置");
     g_signal_connect(display_toggle, "toggled", G_CALLBACK(on_settings_toggled),
@@ -2130,6 +2261,8 @@ static GtkWidget *build_monitor(AppState *state) {
     GtkWidget *display_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_add_css_class(display_controls, "settings-strip");
 
+    gtk_box_append(GTK_BOX(display_controls),
+                   make_label("数据显示", "panel-title", 0.0f));
     state->ascii_button = GTK_TOGGLE_BUTTON(gtk_toggle_button_new_with_label("ASCII"));
     state->hex_button = GTK_TOGGLE_BUTTON(gtk_toggle_button_new_with_label("HEX"));
     state->mixed_button = GTK_TOGGLE_BUTTON(gtk_toggle_button_new_with_label("混合"));
@@ -2138,7 +2271,7 @@ static GtkWidget *build_monitor(AppState *state) {
     gtk_widget_add_css_class(GTK_WIDGET(state->mixed_button), "chip");
     gtk_toggle_button_set_group(state->hex_button, state->ascii_button);
     gtk_toggle_button_set_group(state->mixed_button, state->ascii_button);
-    gtk_toggle_button_set_active(state->ascii_button, TRUE);
+    gtk_toggle_button_set_active(state->mixed_button, TRUE);
     g_signal_connect(state->ascii_button, "toggled", G_CALLBACK(on_mode_toggled), state);
     g_signal_connect(state->hex_button, "toggled", G_CALLBACK(on_mode_toggled), state);
     g_signal_connect(state->mixed_button, "toggled", G_CALLBACK(on_mode_toggled), state);
@@ -2164,7 +2297,22 @@ static GtkWidget *build_monitor(AppState *state) {
     gtk_revealer_set_reveal_child(GTK_REVEALER(display_revealer), FALSE);
     gtk_box_append(GTK_BOX(area), display_revealer);
 
+    GtkWidget *columns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(columns, "column-header");
+    GtkWidget *time_column = make_label("时间 (ms)", NULL, 0.0f);
+    gtk_widget_set_size_request(time_column, 126, -1);
+    GtkWidget *direction_column = make_label("方向", NULL, 0.0f);
+    gtk_widget_set_size_request(direction_column, 54, -1);
+    GtkWidget *data_column = make_label("HEX / 数据", NULL, 0.0f);
+    gtk_widget_set_hexpand(data_column, TRUE);
+    gtk_box_append(GTK_BOX(columns), time_column);
+    gtk_box_append(GTK_BOX(columns), direction_column);
+    gtk_box_append(GTK_BOX(columns), data_column);
+    gtk_box_append(GTK_BOX(columns), make_label("ASCII", NULL, 0.0f));
+    gtk_box_append(GTK_BOX(area), columns);
+
     GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_widget_add_css_class(scroll, "monitor-frame");
     gtk_widget_set_vexpand(scroll, TRUE);
     GtkWidget *view = gtk_text_view_new();
     state->log_view = GTK_TEXT_VIEW(view);
@@ -2177,6 +2325,20 @@ static GtkWidget *build_monitor(AppState *state) {
                                                        "timestamp", NULL);
     state->direction_tag = gtk_text_buffer_create_tag(state->log_buffer,
                                                        "direction", NULL);
+    state->rx_content_tag = gtk_text_buffer_create_tag(state->log_buffer,
+                                                        "rx-content",
+                                                        "foreground", "#83dc69", NULL);
+    state->tx_content_tag = gtk_text_buffer_create_tag(state->log_buffer,
+                                                        "tx-content",
+                                                        "foreground", "#63a9ff", NULL);
+    state->status_content_tag = gtk_text_buffer_create_tag(state->log_buffer,
+                                                            "status-content",
+                                                            "foreground", "#9eafbd", NULL);
+    state->error_content_tag = gtk_text_buffer_create_tag(state->log_buffer,
+                                                           "error-content",
+                                                           "foreground", "#ff7f86", NULL);
+    g_object_set(state->timestamp_tag, "foreground", "#a6b3bf", NULL);
+    g_object_set(state->direction_tag, "weight", PANGO_WEIGHT_BOLD, NULL);
     g_signal_connect(state->show_timestamp, "toggled",
                      G_CALLBACK(on_metadata_toggled), state);
     g_signal_connect(state->show_direction, "toggled",
@@ -2188,57 +2350,43 @@ static GtkWidget *build_monitor(AppState *state) {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
     gtk_box_append(GTK_BOX(area), scroll);
 
-    GtkWidget *composer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *composer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
     gtk_widget_add_css_class(composer, "composer");
-    GtkWidget *composer_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *composer_title = make_label("发送控制", "composer-title", 0.0f);
-    gtk_widget_set_hexpand(composer_title, TRUE);
-    gtk_box_append(GTK_BOX(composer_header), composer_title);
 
     state->send_settings_revealer = GTK_REVEALER(gtk_revealer_new());
     gtk_revealer_set_transition_type(state->send_settings_revealer,
                                      GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
     gtk_revealer_set_transition_duration(state->send_settings_revealer, 180);
     state->send_settings_toggle = GTK_TOGGLE_BUTTON(
-        gtk_toggle_button_new_with_label("发送设置"));
+        gtk_toggle_button_new_with_label("设置"));
     gtk_widget_add_css_class(GTK_WIDGET(state->send_settings_toggle), "chip");
     g_object_set_data(G_OBJECT(state->send_settings_toggle), "settings-name", "发送设置");
     g_signal_connect(state->send_settings_toggle, "toggled",
                      G_CALLBACK(on_settings_toggled), state->send_settings_revealer);
-    gtk_box_append(GTK_BOX(composer_header), GTK_WIDGET(state->send_settings_toggle));
-    gtk_box_append(GTK_BOX(composer), composer_header);
-
     GtkWidget *send_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_append(GTK_BOX(send_row), GTK_WIDGET(state->send_settings_toggle));
     state->send_entry = GTK_ENTRY(gtk_entry_new());
     gtk_widget_add_css_class(GTK_WIDGET(state->send_entry), "send-entry");
     gtk_entry_set_placeholder_text(state->send_entry, "输入要发送的数据…");
     gtk_widget_set_hexpand(GTK_WIDGET(state->send_entry), TRUE);
+
+    static const char *line_endings[] = {"无", "CR", "LF", "CRLF", NULL};
+    state->line_ending_dropdown = GTK_DROP_DOWN(make_dropdown(line_endings));
+    gtk_drop_down_set_selected(state->line_ending_dropdown, 0);
+    gtk_widget_set_size_request(GTK_WIDGET(state->line_ending_dropdown), 82, -1);
+    state->hex_send = GTK_TOGGLE_BUTTON(gtk_toggle_button_new_with_label("HEX"));
+    gtk_widget_add_css_class(GTK_WIDGET(state->hex_send), "chip");
+
     state->send_button = GTK_BUTTON(gtk_button_new_with_label("发送"));
     gtk_widget_add_css_class(GTK_WIDGET(state->send_button), "primary-button");
     gtk_widget_add_css_class(GTK_WIDGET(state->send_button), "send-action");
     g_signal_connect(state->send_button, "clicked", G_CALLBACK(on_send_clicked), state);
     g_signal_connect(state->send_entry, "activate", G_CALLBACK(on_send_entry_activate), state);
     gtk_box_append(GTK_BOX(send_row), GTK_WIDGET(state->send_entry));
+    gtk_box_append(GTK_BOX(send_row), GTK_WIDGET(state->line_ending_dropdown));
+    gtk_box_append(GTK_BOX(send_row), GTK_WIDGET(state->hex_send));
     gtk_box_append(GTK_BOX(send_row), GTK_WIDGET(state->send_button));
     gtk_box_append(GTK_BOX(composer), send_row);
-
-    static const char *line_endings[] = {"无", "CR", "LF", "CRLF", NULL};
-    GtkWidget *settings_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-
-    GtkWidget *format_panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
-    gtk_widget_add_css_class(format_panel, "send-panel");
-    gtk_box_append(GTK_BOX(format_panel), make_label("格式与行尾", "panel-title", 0.0f));
-    GtkWidget *format_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    state->hex_send = GTK_TOGGLE_BUTTON(gtk_toggle_button_new_with_label("HEX 发送"));
-    gtk_widget_add_css_class(GTK_WIDGET(state->hex_send), "chip");
-    gtk_widget_set_valign(GTK_WIDGET(state->hex_send), GTK_ALIGN_END);
-    gtk_box_append(GTK_BOX(format_controls), GTK_WIDGET(state->hex_send));
-    state->line_ending_dropdown = GTK_DROP_DOWN(make_dropdown(line_endings));
-    gtk_drop_down_set_selected(state->line_ending_dropdown, 0);
-    gtk_widget_set_size_request(GTK_WIDGET(state->line_ending_dropdown), 95, -1);
-    gtk_box_append(GTK_BOX(format_controls), make_field("行尾", GTK_WIDGET(state->line_ending_dropdown)));
-    gtk_box_append(GTK_BOX(format_panel), format_controls);
-    gtk_box_append(GTK_BOX(settings_row), format_panel);
 
     GtkWidget *automation_panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
     gtk_widget_add_css_class(automation_panel, "send-panel");
@@ -2270,11 +2418,21 @@ static GtkWidget *build_monitor(AppState *state) {
                      G_CALLBACK(on_auto_send_clicked), state);
     gtk_box_append(GTK_BOX(automation_controls), GTK_WIDGET(state->auto_send_button));
     gtk_box_append(GTK_BOX(automation_panel), automation_controls);
-    gtk_box_append(GTK_BOX(settings_row), automation_panel);
-    gtk_revealer_set_child(state->send_settings_revealer, settings_row);
+    gtk_revealer_set_child(state->send_settings_revealer, automation_panel);
     gtk_revealer_set_reveal_child(state->send_settings_revealer, FALSE);
     gtk_box_append(GTK_BOX(composer), GTK_WIDGET(state->send_settings_revealer));
     gtk_box_append(GTK_BOX(area), composer);
+
+    state->quick_panel_revealer = GTK_REVEALER(gtk_revealer_new());
+    gtk_revealer_set_transition_type(state->quick_panel_revealer,
+                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
+    gtk_revealer_set_transition_duration(state->quick_panel_revealer, 160);
+    gtk_revealer_set_child(state->quick_panel_revealer, build_quick_panel(state));
+    gtk_revealer_set_reveal_child(state->quick_panel_revealer, FALSE);
+    g_signal_connect(state->quick_panel_revealer, "notify::child-revealed",
+                     G_CALLBACK(on_quick_panel_revealed), state);
+    gtk_widget_set_visible(GTK_WIDGET(state->quick_panel_revealer), FALSE);
+    gtk_box_append(GTK_BOX(area), GTK_WIDGET(state->quick_panel_revealer));
 
     GtkWidget *statusbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
     gtk_widget_add_css_class(statusbar, "statusbar");
@@ -2282,23 +2440,10 @@ static GtkWidget *build_monitor(AppState *state) {
     gtk_widget_set_hexpand(GTK_WIDGET(state->connection_label), TRUE);
     gtk_box_append(GTK_BOX(statusbar), GTK_WIDGET(state->connection_label));
     gtk_box_append(GTK_BOX(statusbar), gtk_label_new("事件驱动接收"));
+    gtk_box_append(GTK_BOX(statusbar), gtk_label_new("LF"));
+    gtk_box_append(GTK_BOX(statusbar), gtk_label_new("UTF-8"));
     gtk_box_append(GTK_BOX(area), statusbar);
-
-    GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_hexpand(layout, TRUE);
-    gtk_widget_set_vexpand(layout, TRUE);
-    gtk_box_append(GTK_BOX(layout), area);
-    state->quick_panel_revealer = GTK_REVEALER(gtk_revealer_new());
-    gtk_revealer_set_transition_type(state->quick_panel_revealer,
-                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_LEFT);
-    gtk_revealer_set_transition_duration(state->quick_panel_revealer, 180);
-    gtk_revealer_set_child(state->quick_panel_revealer, build_quick_panel(state));
-    gtk_revealer_set_reveal_child(state->quick_panel_revealer, FALSE);
-    g_signal_connect(state->quick_panel_revealer, "notify::child-revealed",
-                     G_CALLBACK(on_quick_panel_revealed), state);
-    gtk_widget_set_visible(GTK_WIDGET(state->quick_panel_revealer), FALSE);
-    gtk_box_append(GTK_BOX(layout), GTK_WIDGET(state->quick_panel_revealer));
-    return layout;
+    return area;
 }
 
 static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
@@ -2347,6 +2492,41 @@ static void app_state_free(gpointer data) {
     g_free(state);
 }
 
+#ifdef __APPLE__
+static void on_window_close_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    gtk_window_close(GTK_WINDOW(user_data));
+}
+
+static void on_window_minimize_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    gtk_window_minimize(GTK_WINDOW(user_data));
+}
+
+static void on_window_maximize_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    GtkWindow *window = GTK_WINDOW(user_data);
+    if (gtk_window_is_maximized(window)) {
+        gtk_window_unmaximize(window);
+    } else {
+        gtk_window_maximize(window);
+    }
+}
+
+static GtkWidget *make_window_control(const char *icon_name,
+                                      const char *css_class,
+                                      const char *tooltip,
+                                      GCallback callback,
+                                      GtkWindow *window) {
+    GtkWidget *button = gtk_button_new_from_icon_name(icon_name);
+    gtk_widget_add_css_class(button, "window-control");
+    gtk_widget_add_css_class(button, css_class);
+    gtk_widget_set_tooltip_text(button, tooltip);
+    g_signal_connect(button, "clicked", callback, window);
+    return button;
+}
+#endif
+
 static void on_activate(GtkApplication *application, gpointer user_data) {
     (void)user_data;
     AppState *existing = g_object_get_data(G_OBJECT(application), "seriallab-state");
@@ -2357,7 +2537,7 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
 
     AppState *state = g_new0(AppState, 1);
     state->application = application;
-    state->view_mode = VIEW_ASCII;
+    state->view_mode = VIEW_MIXED;
     state->quick_rows = g_ptr_array_new_with_free_func(quick_row_free);
     state->quick_sequence = g_ptr_array_new();
     state->virtual_pairs = g_ptr_array_new_with_free_func(
@@ -2381,24 +2561,63 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     g_object_set_data_full(G_OBJECT(application), "seriallab-state", state, app_state_free);
 
     GtkCssProvider *provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_string(provider, APP_CSS);
+    char *application_css = g_strconcat(APP_CSS_BASE, APP_CSS_WINDOW_CONTROLS,
+                                        APP_CSS_WORKSPACE, NULL);
+    gtk_css_provider_load_from_string(provider, application_css);
+    g_free(application_css);
     gtk_style_context_add_provider_for_display(gdk_display_get_default(),
         GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(provider);
 
     state->window = gtk_application_window_new(application);
     gtk_window_set_title(GTK_WINDOW(state->window), "SerialLab");
-    gtk_window_set_default_size(GTK_WINDOW(state->window), 1080, 700);
+    gtk_window_set_default_size(GTK_WINDOW(state->window), 1440, 900);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     state->connection_shell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    state->connection_hotspot = gtk_button_new_from_icon_name("pan-down-symbolic");
+
+    GtkWidget *app_header = gtk_header_bar_new();
+    gtk_widget_add_css_class(app_header, "app-header");
+#ifdef __APPLE__
+    gtk_header_bar_set_show_title_buttons(GTK_HEADER_BAR(app_header), FALSE);
+    GtkWidget *window_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_box_append(GTK_BOX(window_controls),
+                   make_window_control("window-close-symbolic", "window-close",
+                                       "关闭", G_CALLBACK(on_window_close_clicked),
+                                       GTK_WINDOW(state->window)));
+    gtk_box_append(GTK_BOX(window_controls),
+                   make_window_control("window-minimize-symbolic", "window-minimize",
+                                       "最小化", G_CALLBACK(on_window_minimize_clicked),
+                                       GTK_WINDOW(state->window)));
+    gtk_box_append(GTK_BOX(window_controls),
+                   make_window_control("window-maximize-symbolic", "window-maximize",
+                                       "最大化 / 还原",
+                                       G_CALLBACK(on_window_maximize_clicked),
+                                       GTK_WINDOW(state->window)));
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(app_header), window_controls);
+#else
+    gtk_header_bar_set_show_title_buttons(GTK_HEADER_BAR(app_header), TRUE);
+#endif
+    GtkWidget *brand_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
+    GtkWidget *brand_icon = gtk_image_new_from_icon_name("media-playlist-repeat-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(brand_icon), 19);
+    gtk_widget_add_css_class(brand_icon, "brand-icon");
+    gtk_box_append(GTK_BOX(brand_box), brand_icon);
+    gtk_box_append(GTK_BOX(brand_box), make_label("SerialLab", "brand", 0.0f));
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(app_header), brand_box);
+
+    state->connection_hotspot = gtk_button_new_with_label("○ 未连接  ·  配置串口 ⌄");
     gtk_widget_add_css_class(state->connection_hotspot, "connection-hotspot");
+    gtk_widget_set_hexpand(state->connection_hotspot, TRUE);
+    gtk_widget_set_halign(state->connection_hotspot, GTK_ALIGN_CENTER);
     gtk_widget_set_tooltip_text(state->connection_hotspot, "显示端口与连接设置");
-    gtk_widget_set_visible(state->connection_hotspot, FALSE);
     g_signal_connect(state->connection_hotspot, "clicked",
                      G_CALLBACK(on_connection_hotspot_clicked), state);
-    gtk_box_append(GTK_BOX(state->connection_shell), state->connection_hotspot);
+    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(app_header),
+                                    state->connection_hotspot);
+    GtkWidget *auto_hide_hint = make_label("连接后自动隐藏  ●", "panel-title", 1.0f);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(app_header), auto_hide_hint);
+    gtk_window_set_titlebar(GTK_WINDOW(state->window), app_header);
 
     state->connection_revealer = GTK_REVEALER(gtk_revealer_new());
     gtk_revealer_set_transition_type(state->connection_revealer,
@@ -2413,11 +2632,17 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     g_signal_connect(connection_motion, "enter", G_CALLBACK(on_connection_enter), state);
     g_signal_connect(connection_motion, "leave", G_CALLBACK(on_connection_leave), state);
     gtk_widget_add_controller(state->connection_shell, connection_motion);
+
+    GtkEventController *header_motion = gtk_event_controller_motion_new();
+    g_signal_connect(header_motion, "enter", G_CALLBACK(on_connection_enter), state);
+    g_signal_connect(header_motion, "leave", G_CALLBACK(on_connection_leave), state);
+    gtk_widget_add_controller(app_header, header_motion);
     gtk_box_append(GTK_BOX(root), state->connection_shell);
     GtkWidget *workspace = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_vexpand(workspace, TRUE);
+    GtkWidget *monitor = build_monitor(state);
     gtk_box_append(GTK_BOX(workspace), build_sidebar(state));
-    gtk_box_append(GTK_BOX(workspace), build_monitor(state));
+    gtk_box_append(GTK_BOX(workspace), monitor);
     gtk_box_append(GTK_BOX(root), workspace);
     gtk_window_set_child(GTK_WINDOW(state->window), root);
 
