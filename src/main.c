@@ -25,9 +25,28 @@ typedef enum {
     VIEW_MIXED
 } ViewMode;
 
+typedef struct AppController AppController;
+
 typedef struct {
+    AppController *controller;
     GtkApplication *application;
     GtkWidget *window;
+    GtkWidget *page;
+    GtkWidget *tab_widget;
+    GtkLabel *tab_title_label;
+    GtkLabel *tab_subtitle_label;
+    GtkLabel *tab_status_label;
+    GtkLabel *tab_badge_label;
+    GtkButton *tab_close_button;
+    GtkPopover *tab_rename_popover;
+    GtkEntry *tab_rename_entry;
+    guint session_id;
+    guint unread_count;
+    guint close_arm_source_id;
+    gboolean close_armed;
+    gboolean shutting_down;
+    gboolean session_initialized;
+    char *display_name;
     GtkWidget *connection_shell;
     GtkWidget *connection_hotspot;
     GtkRevealer *connection_revealer;
@@ -108,6 +127,15 @@ typedef struct {
     ViewMode view_mode;
 } AppState;
 
+struct AppController {
+    GtkApplication *application;
+    GtkWidget *window;
+    GtkNotebook *notebook;
+    GtkLabel *session_count_label;
+    GPtrArray *sessions;
+    guint next_session_id;
+};
+
 typedef struct {
     AppState *state;
     GtkWidget *container;
@@ -129,6 +157,9 @@ typedef struct {
 
 static void stop_auto_send(AppState *state);
 static void stop_quick_loop(AppState *state, gboolean add_log);
+static void update_session_tab(AppState *state);
+static AppState *active_session(AppController *controller);
+static void app_state_free(gpointer data);
 static void on_virtual_pair_delete(GtkButton *button, gpointer user_data);
 static void update_virtual_pair_list(AppState *state);
 static void virtual_pair_create_worker(GTask *task, gpointer source_object,
@@ -250,6 +281,25 @@ static const char *APP_CSS_WINDOW_CONTROLS =
     "headerbar windowcontrols button.titlebutton.minimize:hover { background-color: #b88027; border-color: #efbd5d; box-shadow: inset 0 0 0 1px #efbd5d; }"
     "headerbar windowcontrols button.titlebutton.maximize:hover { background-color: #27875a; border-color: #63c993; box-shadow: inset 0 0 0 1px #63c993; }"
     "headerbar windowcontrols button.titlebutton:active { background-color: #1d4a6d; border-color: #98cff8; box-shadow: inset 0 0 0 1px #98cff8; }";
+
+static const char *APP_CSS_TABS =
+    ".session-notebook { background: #08131f; }"
+    ".session-notebook > header { min-height: 52px; padding: 0 10px; background: #0a1622; border-bottom: 1px solid #263847; }"
+    ".session-notebook > header tabs { margin: 0; }"
+    ".session-notebook > header tab { min-width: 210px; min-height: 48px; padding: 0; margin: 0 2px 0 0; background: #0d1a26; border: 1px solid #203444; border-bottom: 0; border-radius: 7px 7px 0 0; }"
+    ".session-notebook > header tab:checked { background: #112332; border-color: #2d526e; box-shadow: inset 0 2px #39a8f6; }"
+    ".session-tab { min-width: 200px; padding: 4px 6px 3px 8px; }"
+    ".session-tab-title { color: #d9e2ea; font-size: 10px; font-weight: 700; }"
+    ".session-tab-subtitle { color: #8296a7; font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', monospace; font-size: 8px; }"
+    ".session-tab-status { color: #718394; font-size: 11px; }"
+    ".tab-connected { color: #79d764; }"
+    ".tab-disconnected { color: #718394; }"
+    ".session-tab-badge { min-width: 18px; min-height: 18px; padding: 0 4px; color: #fff3d5; background: #9b681d; border-radius: 5px; font-size: 8px; font-weight: 700; }"
+    ".session-tab-close { min-width: 24px; min-height: 24px; padding: 0; border-color: transparent; background: transparent; }"
+    ".session-tab-close:hover { color: #ffffff; background: #4c2730; border-color: #8d4653; }"
+    ".session-tab-close.close-armed { color: #ffffff; background: #c94852; border-color: #f07a82; }"
+    ".new-session-button { min-width: 36px; min-height: 32px; padding: 0; margin: 7px 3px; color: #69b8ff; border-color: #2c4b63; background: #102231; }"
+    ".session-count { color: #8296a7; font-size: 9px; }";
 
 static const char *APP_CSS_WORKSPACE =
     ".monitor-toolbar { min-height: 36px; background: #0b1824; border-bottom: 1px solid #263847; padding: 4px 12px; }"
@@ -624,17 +674,24 @@ static gboolean drain_receive_buffer(gpointer user_data) {
     AppState *state = user_data;
     uint8_t data[4096];
     size_t count;
+    gboolean received = FALSE;
 
-    if (state->window == NULL) {
+    if (state->window == NULL || state->shutting_down) {
         sl_serial_session_ack_notification(&state->session);
         return G_SOURCE_REMOVE;
     }
 
     while ((count = sl_serial_session_read(&state->session, data, sizeof(data))) > 0) {
+        received = TRUE;
         state->rx_bytes += count;
         char *formatted = format_received(data, count, state->view_mode);
         append_log(state, "RX", formatted);
         g_free(formatted);
+    }
+    if (received && state->controller != NULL &&
+        active_session(state->controller) != state) {
+        state->unread_count++;
+        update_session_tab(state);
     }
     sl_serial_session_ack_notification(&state->session);
     return G_SOURCE_REMOVE;
@@ -684,6 +741,21 @@ static void refresh_ports(AppState *state) {
     g_free(items);
     g_ptr_array_unref(ports);
     g_free(preferred);
+}
+
+static void refresh_all_session_ports(AppController *controller) {
+    if (controller == NULL || controller->sessions == NULL) {
+        return;
+    }
+    for (guint i = 0; i < controller->sessions->len; ++i) {
+        AppState *session_state = g_ptr_array_index(controller->sessions, i);
+        if (session_state == NULL || session_state->shutting_down ||
+            session_state->port_dropdown == NULL) {
+            continue;
+        }
+        refresh_ports(session_state);
+        update_session_tab(session_state);
+    }
 }
 
 static gboolean hide_connection_bar(gpointer user_data) {
@@ -739,9 +811,12 @@ static void on_connection_hotspot_clicked(GtkButton *button, gpointer user_data)
 static void set_connection_ui(AppState *state, gboolean connected) {
     gtk_button_set_label(state->connect_button, connected ? "断开" : "连接");
     gtk_label_set_text(state->connection_label, connected ? "● 已连接" : "○ 未连接");
-    gtk_button_set_label(GTK_BUTTON(state->connection_hotspot),
-                         connected ? "● 已连接  ·  移入显示连接设置 ⌄"
-                                   : "○ 未连接  ·  配置串口 ⌄");
+    if (state->connection_hotspot != NULL) {
+        gtk_button_set_label(GTK_BUTTON(state->connection_hotspot),
+                             connected ? "● 已连接  ·  移入显示连接设置 ⌄"
+                                       : "○ 未连接  ·  配置串口 ⌄");
+        gtk_widget_set_visible(state->connection_hotspot, connected);
+    }
     if (connected) {
         gtk_widget_add_css_class(GTK_WIDGET(state->connection_label), "connected");
     } else {
@@ -761,6 +836,7 @@ static void set_connection_ui(AppState *state, gboolean connected) {
         gtk_widget_remove_css_class(state->connection_shell, "connected-shell");
         gtk_revealer_set_reveal_child(state->connection_revealer, TRUE);
     }
+    update_session_tab(state);
 }
 
 static void on_connect_clicked(GtkButton *button, gpointer user_data) {
@@ -811,6 +887,7 @@ static void on_connect_clicked(GtkButton *button, gpointer user_data) {
                  port_name, baud_text, config.data_bits,
                  parity_summary_codes[config.parity], config.stop_bits);
         gtk_button_set_label(GTK_BUTTON(state->connection_hotspot), summary);
+        update_session_tab(state);
         char message[256];
         static const char parity_codes[] = {'N', 'E', 'O'};
         const char *flow_text = selected_string(state->flow_control_dropdown);
@@ -1710,7 +1787,8 @@ static GtkWidget *build_quick_panel(AppState *state) {
 
 static void on_refresh_clicked(GtkButton *button, gpointer user_data) {
     (void)button;
-    refresh_ports(user_data);
+    AppState *state = user_data;
+    refresh_all_session_ports(state->controller);
 }
 
 static gboolean start_offline_logging(AppState *state) {
@@ -1940,15 +2018,22 @@ static void on_virtual_pair_delete(GtkButton *button, gpointer user_data) {
 
     char *endpoint_a = g_strdup(sl_virtual_port_pair_endpoint_a(pair));
     char *endpoint_b = g_strdup(sl_virtual_port_pair_endpoint_b(pair));
-    if (state->connected_port != NULL &&
-        (strcmp(state->connected_port, endpoint_a) == 0 ||
-         strcmp(state->connected_port, endpoint_b) == 0)) {
-        stop_auto_send(state);
-        stop_quick_loop(state, FALSE);
-        sl_serial_session_close(&state->session);
-        g_clear_pointer(&state->connected_port, g_free);
-        set_connection_ui(state, FALSE);
-        append_log(state, "--", "已断开即将删除的虚拟串口");
+    AppController *controller = state->controller;
+    if (controller != NULL && controller->sessions != NULL) {
+        for (guint i = 0; i < controller->sessions->len; ++i) {
+            AppState *session_state = g_ptr_array_index(controller->sessions, i);
+            if (session_state->connected_port == NULL ||
+                (strcmp(session_state->connected_port, endpoint_a) != 0 &&
+                 strcmp(session_state->connected_port, endpoint_b) != 0)) {
+                continue;
+            }
+            stop_auto_send(session_state);
+            stop_quick_loop(session_state, FALSE);
+            sl_serial_session_close(&session_state->session);
+            g_clear_pointer(&session_state->connected_port, g_free);
+            set_connection_ui(session_state, FALSE);
+            append_log(session_state, "--", "已断开即将删除的虚拟串口");
+        }
     }
 
     state->virtual_pair_busy = TRUE;
@@ -2043,7 +2128,7 @@ static void on_virtual_pair_create_finished(GObject *source,
     } else {
         g_ptr_array_add(state->virtual_pairs, pair);
         update_virtual_pair_list(state);
-        refresh_ports(state);
+        refresh_all_session_ports(state->controller);
         char *status = g_strdup_printf("已创建：%s ↔ %s",
             sl_virtual_port_pair_endpoint_a(pair),
             sl_virtual_port_pair_endpoint_b(pair));
@@ -2072,7 +2157,7 @@ static void on_virtual_pair_delete_finished(GObject *source,
                 g_ptr_array_remove_index(state->virtual_pairs, i);
                 if (state->window != NULL) {
                     update_virtual_pair_list(state);
-                    refresh_ports(state);
+                    refresh_all_session_ports(state->controller);
                     gtk_label_set_text(state->virtual_pair_status_label,
                                        "虚拟串口对已删除");
                     append_log(state, "--", message);
@@ -2446,19 +2531,118 @@ static GtkWidget *build_monitor(AppState *state) {
     return area;
 }
 
-static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
-    (void)widget;
+static AppState *active_session(AppController *controller) {
+    if (controller == NULL || controller->notebook == NULL) {
+        return NULL;
+    }
+    const int page_index = gtk_notebook_get_current_page(controller->notebook);
+    if (page_index < 0) {
+        return NULL;
+    }
+    GtkWidget *page = gtk_notebook_get_nth_page(controller->notebook, page_index);
+    return page != NULL ? g_object_get_data(G_OBJECT(page), "seriallab-session") : NULL;
+}
+
+static void update_controller_session_count(AppController *controller) {
+    if (controller == NULL || controller->session_count_label == NULL ||
+        controller->sessions == NULL) {
+        return;
+    }
+    char text[32];
+    snprintf(text, sizeof(text), "%u 个串口会话", controller->sessions->len);
+    gtk_label_set_text(controller->session_count_label, text);
+}
+
+static void update_session_tab(AppState *state) {
+    if (state == NULL || state->tab_title_label == NULL ||
+        state->tab_subtitle_label == NULL || state->tab_status_label == NULL) {
+        return;
+    }
+
+    gtk_label_set_text(state->tab_title_label,
+                       state->display_name != NULL ? state->display_name : "串口会话");
+    const gboolean connected = state->session_initialized &&
+                               sl_serial_session_is_open(&state->session);
+    const char *port = state->connected_port != NULL
+                           ? state->connected_port
+                           : selected_string(state->port_dropdown);
+    const char *baud = selected_string(state->baud_dropdown);
+    if (port == NULL) {
+        port = "未发现串口";
+    }
+    if (baud == NULL) {
+        baud = "115200";
+    }
+    char subtitle[256];
+    snprintf(subtitle, sizeof(subtitle), "%s   %s", port, baud);
+    gtk_label_set_text(state->tab_subtitle_label, subtitle);
+    gtk_label_set_text(state->tab_status_label, "●");
+    if (connected) {
+        gtk_widget_add_css_class(GTK_WIDGET(state->tab_status_label), "tab-connected");
+        gtk_widget_remove_css_class(GTK_WIDGET(state->tab_status_label),
+                                    "tab-disconnected");
+    } else {
+        gtk_widget_add_css_class(GTK_WIDGET(state->tab_status_label),
+                                 "tab-disconnected");
+        gtk_widget_remove_css_class(GTK_WIDGET(state->tab_status_label),
+                                    "tab-connected");
+    }
+
+    if (state->tab_badge_label != NULL) {
+        if (state->unread_count == 0) {
+            gtk_widget_set_visible(GTK_WIDGET(state->tab_badge_label), FALSE);
+        } else {
+            char badge[16];
+            if (state->unread_count > 99) {
+                g_strlcpy(badge, "99+", sizeof(badge));
+            } else {
+                snprintf(badge, sizeof(badge), "%u", state->unread_count);
+            }
+            gtk_label_set_text(state->tab_badge_label, badge);
+            gtk_widget_set_visible(GTK_WIDGET(state->tab_badge_label), TRUE);
+        }
+    }
+}
+
+static void on_session_setting_changed(GObject *object, GParamSpec *pspec,
+                                       gpointer user_data) {
+    (void)object;
+    (void)pspec;
+    update_session_tab(user_data);
+}
+
+static gboolean reset_close_arm(gpointer user_data) {
     AppState *state = user_data;
+    state->close_arm_source_id = 0;
+    state->close_armed = FALSE;
+    if (state->tab_close_button != NULL) {
+        gtk_widget_remove_css_class(GTK_WIDGET(state->tab_close_button), "close-armed");
+        gtk_widget_set_tooltip_text(GTK_WIDGET(state->tab_close_button), "关闭串口会话");
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void session_shutdown(AppState *state) {
+    if (state == NULL || state->shutting_down) {
+        return;
+    }
+    state->shutting_down = TRUE;
     stop_auto_send(state);
     stop_quick_loop(state, FALSE);
     cancel_connection_hide(state);
+    if (state->close_arm_source_id != 0) {
+        g_source_remove(state->close_arm_source_id);
+        state->close_arm_source_id = 0;
+    }
     if (state->quick_save_source_id != 0) {
         g_source_remove(state->quick_save_source_id);
         state->quick_save_source_id = 0;
     }
     quick_save_now(state);
     close_offline_log(state);
-    sl_serial_session_close(&state->session);
+    if (state->session_initialized) {
+        sl_serial_session_close(&state->session);
+    }
     g_clear_pointer(&state->connected_port, g_free);
     if (state->virtual_pairs != NULL && !state->virtual_pair_busy) {
         g_ptr_array_set_size(state->virtual_pairs, 0);
@@ -2470,10 +2654,277 @@ static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
     state->window = NULL;
 }
 
+static GtkWidget *create_session(AppController *controller);
+
+static void remove_session(AppState *state) {
+    if (state == NULL || state->controller == NULL) {
+        return;
+    }
+    AppController *controller = state->controller;
+    const int page_index = gtk_notebook_page_num(controller->notebook, state->page);
+    session_shutdown(state);
+    if (page_index >= 0) {
+        gtk_notebook_remove_page(controller->notebook, page_index);
+    }
+    for (guint i = 0; i < controller->sessions->len; ++i) {
+        if (g_ptr_array_index(controller->sessions, i) == state) {
+            g_ptr_array_remove_index(controller->sessions, i);
+            break;
+        }
+    }
+    update_controller_session_count(controller);
+    if (controller->sessions->len == 0 && controller->window != NULL) {
+        create_session(controller);
+    }
+}
+
+static void on_session_close_clicked(GtkButton *button, gpointer user_data) {
+    AppState *state = user_data;
+    if (state->session_initialized && sl_serial_session_is_open(&state->session) &&
+        !state->close_armed) {
+        state->close_armed = TRUE;
+        gtk_widget_add_css_class(GTK_WIDGET(button), "close-armed");
+        gtk_widget_set_tooltip_text(GTK_WIDGET(button), "再次点击：断开串口并关闭会话");
+        append_log(state, "--", "串口仍处于连接状态，再次点击标签关闭按钮即可断开并关闭");
+        if (state->close_arm_source_id != 0) {
+            g_source_remove(state->close_arm_source_id);
+        }
+        state->close_arm_source_id = g_timeout_add(3000, reset_close_arm, state);
+        return;
+    }
+    remove_session(state);
+}
+
+static void on_tab_name_saved(GtkButton *button, gpointer user_data) {
+    (void)button;
+    AppState *state = user_data;
+    const char *name = gtk_editable_get_text(GTK_EDITABLE(state->tab_rename_entry));
+    char *trimmed = g_strstrip(g_strdup(name));
+    if (*trimmed != '\0') {
+        g_free(state->display_name);
+        state->display_name = g_strndup(trimmed, 32);
+        update_session_tab(state);
+    }
+    g_free(trimmed);
+    gtk_popover_popdown(state->tab_rename_popover);
+}
+
+static void on_tab_name_entry_activate(GtkEntry *entry, gpointer user_data) {
+    (void)entry;
+    on_tab_name_saved(NULL, user_data);
+}
+
+static void on_tab_title_pressed(GtkGestureClick *gesture, int n_press,
+                                 double x, double y, gpointer user_data) {
+    (void)gesture;
+    (void)x;
+    (void)y;
+    if (n_press != 2) {
+        return;
+    }
+    AppState *state = user_data;
+    gtk_editable_set_text(GTK_EDITABLE(state->tab_rename_entry),
+                          state->display_name != NULL ? state->display_name : "");
+    gtk_popover_popup(state->tab_rename_popover);
+    gtk_widget_grab_focus(GTK_WIDGET(state->tab_rename_entry));
+}
+
+static GtkWidget *build_session_tab(AppState *state) {
+    GtkWidget *tab = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_add_css_class(tab, "session-tab");
+
+    state->tab_status_label = GTK_LABEL(make_label("●", "session-tab-status", 0.5f));
+    gtk_box_append(GTK_BOX(tab), GTK_WIDGET(state->tab_status_label));
+
+    GtkWidget *texts = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    state->tab_title_label = GTK_LABEL(
+        make_label(state->display_name, "session-tab-title", 0.0f));
+    gtk_label_set_ellipsize(state->tab_title_label, PANGO_ELLIPSIZE_END);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(state->tab_title_label), "双击重命名标签");
+    GtkGesture *rename_gesture = gtk_gesture_click_new();
+    g_signal_connect(rename_gesture, "pressed",
+                     G_CALLBACK(on_tab_title_pressed), state);
+    gtk_widget_add_controller(GTK_WIDGET(state->tab_title_label),
+                              GTK_EVENT_CONTROLLER(rename_gesture));
+    state->tab_subtitle_label = GTK_LABEL(
+        make_label("未发现串口   115200", "session-tab-subtitle", 0.0f));
+    gtk_label_set_ellipsize(state->tab_subtitle_label, PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(state->tab_subtitle_label, 30);
+    gtk_box_append(GTK_BOX(texts), GTK_WIDGET(state->tab_title_label));
+    gtk_box_append(GTK_BOX(texts), GTK_WIDGET(state->tab_subtitle_label));
+    gtk_box_append(GTK_BOX(tab), texts);
+
+    state->tab_badge_label = GTK_LABEL(make_label("", "session-tab-badge", 0.5f));
+    gtk_widget_set_visible(GTK_WIDGET(state->tab_badge_label), FALSE);
+    gtk_box_append(GTK_BOX(tab), GTK_WIDGET(state->tab_badge_label));
+
+    state->tab_close_button = GTK_BUTTON(
+        gtk_button_new_from_icon_name("window-close-symbolic"));
+    gtk_widget_add_css_class(GTK_WIDGET(state->tab_close_button), "session-tab-close");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(state->tab_close_button), "关闭串口会话");
+    g_signal_connect(state->tab_close_button, "clicked",
+                     G_CALLBACK(on_session_close_clicked), state);
+    gtk_box_append(GTK_BOX(tab), GTK_WIDGET(state->tab_close_button));
+
+    state->tab_rename_popover = GTK_POPOVER(gtk_popover_new());
+    GtkWidget *rename_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_size_request(rename_box, 220, -1);
+    gtk_widget_set_margin_top(rename_box, 8);
+    gtk_widget_set_margin_bottom(rename_box, 8);
+    gtk_widget_set_margin_start(rename_box, 8);
+    gtk_widget_set_margin_end(rename_box, 8);
+    gtk_box_append(GTK_BOX(rename_box), make_label("标签名称", "panel-title", 0.0f));
+    state->tab_rename_entry = GTK_ENTRY(gtk_entry_new());
+    gtk_entry_set_max_length(state->tab_rename_entry, 32);
+    gtk_box_append(GTK_BOX(rename_box), GTK_WIDGET(state->tab_rename_entry));
+    GtkWidget *save_name = gtk_button_new_with_label("保存名称");
+    gtk_widget_add_css_class(save_name, "primary-button");
+    g_signal_connect(save_name, "clicked", G_CALLBACK(on_tab_name_saved), state);
+    g_signal_connect(state->tab_rename_entry, "activate",
+                     G_CALLBACK(on_tab_name_entry_activate), state);
+    gtk_box_append(GTK_BOX(rename_box), save_name);
+    gtk_popover_set_child(state->tab_rename_popover, rename_box);
+    gtk_widget_set_parent(GTK_WIDGET(state->tab_rename_popover), tab);
+
+    state->tab_widget = tab;
+    return tab;
+}
+
+static GtkWidget *build_session_page(AppState *state) {
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(root, TRUE);
+    gtk_widget_set_vexpand(root, TRUE);
+    state->page = root;
+    g_object_set_data(G_OBJECT(root), "seriallab-session", state);
+
+    state->connection_shell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    state->connection_hotspot = gtk_button_new_with_label(
+        "● 已连接  ·  移入显示连接设置 ⌄");
+    gtk_widget_add_css_class(state->connection_hotspot, "connection-hotspot");
+    gtk_widget_set_hexpand(state->connection_hotspot, TRUE);
+    gtk_widget_set_tooltip_text(state->connection_hotspot, "显示当前标签的连接设置");
+    gtk_widget_set_visible(state->connection_hotspot, FALSE);
+    g_signal_connect(state->connection_hotspot, "clicked",
+                     G_CALLBACK(on_connection_hotspot_clicked), state);
+    gtk_box_append(GTK_BOX(state->connection_shell), state->connection_hotspot);
+
+    state->connection_revealer = GTK_REVEALER(gtk_revealer_new());
+    gtk_revealer_set_transition_type(state->connection_revealer,
+                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
+    gtk_revealer_set_transition_duration(state->connection_revealer, 220);
+    gtk_revealer_set_child(state->connection_revealer, build_topbar(state));
+    gtk_revealer_set_reveal_child(state->connection_revealer, TRUE);
+    gtk_box_append(GTK_BOX(state->connection_shell),
+                   GTK_WIDGET(state->connection_revealer));
+    gtk_box_append(GTK_BOX(root), state->connection_shell);
+
+    GtkEventController *connection_motion = gtk_event_controller_motion_new();
+    g_signal_connect(connection_motion, "enter", G_CALLBACK(on_connection_enter), state);
+    g_signal_connect(connection_motion, "leave", G_CALLBACK(on_connection_leave), state);
+    gtk_widget_add_controller(state->connection_shell, connection_motion);
+
+    GtkWidget *workspace = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_vexpand(workspace, TRUE);
+    GtkWidget *monitor = build_monitor(state);
+    gtk_box_append(GTK_BOX(workspace), build_sidebar(state));
+    gtk_box_append(GTK_BOX(workspace), monitor);
+    gtk_box_append(GTK_BOX(root), workspace);
+    return root;
+}
+
+static GtkWidget *create_session(AppController *controller) {
+    AppState *state = g_new0(AppState, 1);
+    state->controller = controller;
+    state->application = controller->application;
+    state->window = controller->window;
+    state->session_id = ++controller->next_session_id;
+    state->display_name = g_strdup_printf("串口 %u", state->session_id);
+    state->view_mode = VIEW_MIXED;
+    state->quick_rows = g_ptr_array_new_with_free_func(quick_row_free);
+    state->quick_sequence = g_ptr_array_new();
+    state->virtual_pairs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)sl_virtual_port_pair_destroy);
+
+    char *quick_name = state->session_id == 1
+                           ? g_strdup("quick-strings.ini")
+                           : g_strdup_printf("quick-strings-%u.ini", state->session_id);
+    char *settings_name = state->session_id == 1
+                              ? g_strdup("settings.ini")
+                              : g_strdup_printf("settings-%u.ini", state->session_id);
+    state->quick_config_path = g_build_filename(g_get_user_config_dir(), "seriallab",
+                                                quick_name, NULL);
+    state->settings_path = g_build_filename(g_get_user_config_dir(), "seriallab",
+                                            settings_name, NULL);
+    g_free(quick_name);
+    g_free(settings_name);
+    load_log_settings(state);
+
+    if (sl_serial_session_init(&state->session, 1024 * 1024,
+                               on_serial_data_ready, state) != 0) {
+        app_state_free(state);
+        return NULL;
+    }
+    state->session_initialized = TRUE;
+
+    GtkWidget *page = build_session_page(state);
+    GtkWidget *tab = build_session_tab(state);
+    const int page_index = gtk_notebook_append_page(controller->notebook, page, tab);
+    GtkNotebookPage *notebook_page =
+        gtk_notebook_get_page(controller->notebook, page);
+    g_object_set(notebook_page, "tab-expand", FALSE, "tab-fill", FALSE, NULL);
+    gtk_notebook_set_tab_reorderable(controller->notebook, page, TRUE);
+    g_ptr_array_add(controller->sessions, state);
+    gtk_notebook_set_current_page(controller->notebook, page_index);
+    refresh_ports(state);
+    g_signal_connect(state->port_dropdown, "notify::selected",
+                     G_CALLBACK(on_session_setting_changed), state);
+    g_signal_connect(state->baud_dropdown, "notify::selected",
+                     G_CALLBACK(on_session_setting_changed), state);
+    append_log(state, "--", "SerialLab 串口会话已就绪");
+    update_session_tab(state);
+    update_controller_session_count(controller);
+    return page;
+}
+
+static void on_new_session_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    create_session(user_data);
+}
+
+static void on_session_switched(GtkNotebook *notebook, GtkWidget *page,
+                                guint page_num, gpointer user_data) {
+    (void)notebook;
+    (void)page_num;
+    AppController *controller = user_data;
+    AppState *state = page != NULL
+                          ? g_object_get_data(G_OBJECT(page), "seriallab-session")
+                          : NULL;
+    if (state != NULL) {
+        state->unread_count = 0;
+        update_session_tab(state);
+        gtk_widget_grab_focus(GTK_WIDGET(state->send_entry));
+    }
+    update_controller_session_count(controller);
+}
+
+static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
+    (void)widget;
+    AppController *controller = user_data;
+    controller->window = NULL;
+    if (controller->sessions != NULL) {
+        for (guint i = 0; i < controller->sessions->len; ++i) {
+            session_shutdown(g_ptr_array_index(controller->sessions, i));
+        }
+        g_ptr_array_set_size(controller->sessions, 0);
+    }
+}
+
 static void app_state_free(gpointer data) {
     AppState *state = data;
-    close_offline_log(state);
-    sl_serial_session_destroy(&state->session);
+    session_shutdown(state);
+    if (state->session_initialized) {
+        sl_serial_session_destroy(&state->session);
+    }
     if (state->quick_rows != NULL) {
         g_ptr_array_unref(state->quick_rows);
     }
@@ -2489,7 +2940,16 @@ static void app_state_free(gpointer data) {
     g_free(state->log_directory);
     g_free(state->log_session_stamp);
     g_free(state->connected_port);
+    g_free(state->display_name);
     g_free(state);
+}
+
+static void app_controller_free(gpointer data) {
+    AppController *controller = data;
+    if (controller->sessions != NULL) {
+        g_ptr_array_unref(controller->sessions);
+    }
+    g_free(controller);
 }
 
 #ifdef __APPLE__
@@ -2529,52 +2989,33 @@ static GtkWidget *make_window_control(const char *icon_name,
 
 static void on_activate(GtkApplication *application, gpointer user_data) {
     (void)user_data;
-    AppState *existing = g_object_get_data(G_OBJECT(application), "seriallab-state");
+    AppController *existing = g_object_get_data(G_OBJECT(application),
+                                                "seriallab-controller");
     if (existing != NULL && existing->window != NULL) {
         gtk_window_present(GTK_WINDOW(existing->window));
         return;
     }
 
-    AppState *state = g_new0(AppState, 1);
-    state->application = application;
-    state->view_mode = VIEW_MIXED;
-    state->quick_rows = g_ptr_array_new_with_free_func(quick_row_free);
-    state->quick_sequence = g_ptr_array_new();
-    state->virtual_pairs = g_ptr_array_new_with_free_func(
-        (GDestroyNotify)sl_virtual_port_pair_destroy);
-    state->quick_config_path = g_build_filename(g_get_user_config_dir(), "seriallab",
-                                                "quick-strings.ini", NULL);
-    state->settings_path = g_build_filename(g_get_user_config_dir(), "seriallab",
-                                            "settings.ini", NULL);
-    load_log_settings(state);
-    if (sl_serial_session_init(&state->session, 1024 * 1024,
-                               on_serial_data_ready, state) != 0) {
-        g_ptr_array_unref(state->quick_rows);
-        g_ptr_array_unref(state->quick_sequence);
-        g_ptr_array_unref(state->virtual_pairs);
-        g_free(state->quick_config_path);
-        g_free(state->settings_path);
-        g_free(state->log_directory);
-        g_free(state);
-        return;
-    }
-    g_object_set_data_full(G_OBJECT(application), "seriallab-state", state, app_state_free);
+    AppController *controller = g_new0(AppController, 1);
+    controller->application = application;
+    controller->sessions = g_ptr_array_new_with_free_func(app_state_free);
+    g_object_set_data_full(G_OBJECT(application), "seriallab-controller", controller,
+                           app_controller_free);
 
     GtkCssProvider *provider = gtk_css_provider_new();
     char *application_css = g_strconcat(APP_CSS_BASE, APP_CSS_WINDOW_CONTROLS,
-                                        APP_CSS_WORKSPACE, NULL);
+                                        APP_CSS_TABS, APP_CSS_WORKSPACE, NULL);
     gtk_css_provider_load_from_string(provider, application_css);
     g_free(application_css);
     gtk_style_context_add_provider_for_display(gdk_display_get_default(),
         GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(provider);
 
-    state->window = gtk_application_window_new(application);
-    gtk_window_set_title(GTK_WINDOW(state->window), "SerialLab");
-    gtk_window_set_default_size(GTK_WINDOW(state->window), 1440, 900);
+    controller->window = gtk_application_window_new(application);
+    gtk_window_set_title(GTK_WINDOW(controller->window), "SerialLab");
+    gtk_window_set_default_size(GTK_WINDOW(controller->window), 1440, 900);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    state->connection_shell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
     GtkWidget *app_header = gtk_header_bar_new();
     gtk_widget_add_css_class(app_header, "app-header");
@@ -2584,16 +3025,16 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     gtk_box_append(GTK_BOX(window_controls),
                    make_window_control("window-close-symbolic", "window-close",
                                        "关闭", G_CALLBACK(on_window_close_clicked),
-                                       GTK_WINDOW(state->window)));
+                                       GTK_WINDOW(controller->window)));
     gtk_box_append(GTK_BOX(window_controls),
                    make_window_control("window-minimize-symbolic", "window-minimize",
                                        "最小化", G_CALLBACK(on_window_minimize_clicked),
-                                       GTK_WINDOW(state->window)));
+                                       GTK_WINDOW(controller->window)));
     gtk_box_append(GTK_BOX(window_controls),
                    make_window_control("window-maximize-symbolic", "window-maximize",
                                        "最大化 / 还原",
                                        G_CALLBACK(on_window_maximize_clicked),
-                                       GTK_WINDOW(state->window)));
+                                       GTK_WINDOW(controller->window)));
     gtk_header_bar_pack_start(GTK_HEADER_BAR(app_header), window_controls);
 #else
     gtk_header_bar_set_show_title_buttons(GTK_HEADER_BAR(app_header), TRUE);
@@ -2606,50 +3047,35 @@ static void on_activate(GtkApplication *application, gpointer user_data) {
     gtk_box_append(GTK_BOX(brand_box), make_label("SerialLab", "brand", 0.0f));
     gtk_header_bar_pack_start(GTK_HEADER_BAR(app_header), brand_box);
 
-    state->connection_hotspot = gtk_button_new_with_label("○ 未连接  ·  配置串口 ⌄");
-    gtk_widget_add_css_class(state->connection_hotspot, "connection-hotspot");
-    gtk_widget_set_hexpand(state->connection_hotspot, TRUE);
-    gtk_widget_set_halign(state->connection_hotspot, GTK_ALIGN_CENTER);
-    gtk_widget_set_tooltip_text(state->connection_hotspot, "显示端口与连接设置");
-    g_signal_connect(state->connection_hotspot, "clicked",
-                     G_CALLBACK(on_connection_hotspot_clicked), state);
-    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(app_header),
-                                    state->connection_hotspot);
-    GtkWidget *auto_hide_hint = make_label("连接后自动隐藏  ●", "panel-title", 1.0f);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(app_header), auto_hide_hint);
-    gtk_window_set_titlebar(GTK_WINDOW(state->window), app_header);
+    controller->session_count_label = GTK_LABEL(
+        make_label("0 个串口会话", "session-count", 1.0f));
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(app_header),
+                            GTK_WIDGET(controller->session_count_label));
+    gtk_window_set_titlebar(GTK_WINDOW(controller->window), app_header);
 
-    state->connection_revealer = GTK_REVEALER(gtk_revealer_new());
-    gtk_revealer_set_transition_type(state->connection_revealer,
-                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
-    gtk_revealer_set_transition_duration(state->connection_revealer, 220);
-    gtk_revealer_set_child(state->connection_revealer, build_topbar(state));
-    gtk_revealer_set_reveal_child(state->connection_revealer, TRUE);
-    gtk_box_append(GTK_BOX(state->connection_shell),
-                   GTK_WIDGET(state->connection_revealer));
+    controller->notebook = GTK_NOTEBOOK(gtk_notebook_new());
+    gtk_widget_add_css_class(GTK_WIDGET(controller->notebook), "session-notebook");
+    gtk_notebook_set_show_border(controller->notebook, FALSE);
+    gtk_notebook_set_scrollable(controller->notebook, TRUE);
+    gtk_notebook_set_tab_pos(controller->notebook, GTK_POS_TOP);
+    gtk_widget_set_hexpand(GTK_WIDGET(controller->notebook), TRUE);
+    gtk_widget_set_vexpand(GTK_WIDGET(controller->notebook), TRUE);
+    g_signal_connect(controller->notebook, "switch-page",
+                     G_CALLBACK(on_session_switched), controller);
 
-    GtkEventController *connection_motion = gtk_event_controller_motion_new();
-    g_signal_connect(connection_motion, "enter", G_CALLBACK(on_connection_enter), state);
-    g_signal_connect(connection_motion, "leave", G_CALLBACK(on_connection_leave), state);
-    gtk_widget_add_controller(state->connection_shell, connection_motion);
+    GtkWidget *new_session = gtk_button_new_from_icon_name("list-add-symbolic");
+    gtk_widget_add_css_class(new_session, "new-session-button");
+    gtk_widget_set_tooltip_text(new_session, "新建串口会话");
+    g_signal_connect(new_session, "clicked",
+                     G_CALLBACK(on_new_session_clicked), controller);
+    gtk_notebook_set_action_widget(controller->notebook, new_session, GTK_PACK_END);
+    gtk_box_append(GTK_BOX(root), GTK_WIDGET(controller->notebook));
+    gtk_window_set_child(GTK_WINDOW(controller->window), root);
 
-    GtkEventController *header_motion = gtk_event_controller_motion_new();
-    g_signal_connect(header_motion, "enter", G_CALLBACK(on_connection_enter), state);
-    g_signal_connect(header_motion, "leave", G_CALLBACK(on_connection_leave), state);
-    gtk_widget_add_controller(app_header, header_motion);
-    gtk_box_append(GTK_BOX(root), state->connection_shell);
-    GtkWidget *workspace = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_vexpand(workspace, TRUE);
-    GtkWidget *monitor = build_monitor(state);
-    gtk_box_append(GTK_BOX(workspace), build_sidebar(state));
-    gtk_box_append(GTK_BOX(workspace), monitor);
-    gtk_box_append(GTK_BOX(root), workspace);
-    gtk_window_set_child(GTK_WINDOW(state->window), root);
-
-    refresh_ports(state);
-    append_log(state, "--", "SerialLab 已就绪");
-    g_signal_connect(state->window, "destroy", G_CALLBACK(on_window_destroy), state);
-    gtk_window_present(GTK_WINDOW(state->window));
+    create_session(controller);
+    g_signal_connect(controller->window, "destroy",
+                     G_CALLBACK(on_window_destroy), controller);
+    gtk_window_present(GTK_WINDOW(controller->window));
 }
 
 int main(int argc, char **argv) {

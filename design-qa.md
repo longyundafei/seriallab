@@ -1,54 +1,52 @@
-# SerialLab 方案 3 Design QA
+# SerialLab 多串口标签页 · 方案 2 Design QA
 
-- Source visual truth: `/var/folders/3n/7m8gfzfs4m376nx8bnrbmyzh0000gn/T/codex-clipboard-9c4d2301-c2f3-4927-8cc9-a6a3518de4c5.png`
-- Implementation screenshots:
-  - `artifacts/design-qa/implementation-main.png`
-  - `artifacts/design-qa/implementation-multi.png`
-- Full-view comparison: `artifacts/design-qa/comparison-full.png`
-- Focused comparison: `artifacts/design-qa/comparison-bottom-panel.png`
+- Source visual truth: `/Users/devil/.codex/generated_images/019f5a33-fd54-7982-80c3-c7596a7eb0b3/call_oV0aM6sQS9CxGIg15UN8TpRN.png`
+- Saved source copy: `artifacts/design-qa/multitab-option2-reference.png`
+- Implementation screenshot: `artifacts/design-qa/multitab-v4-final.jpg`
+- Full-view comparison: `artifacts/design-qa/multitab-v4-comparison.jpg`
 - Source viewport: 1487 × 1058
-- Captured implementation viewport: 1235 × 768 (macOS capture surface limit)
-- State: dark theme, disconnected serial session, multi-command drawer expanded
+- Captured implementation viewport: 1249 × 768
+- Density normalization: the source was proportionally resized to the implementation height for the combined comparison; neither side was stretched.
+- State mismatch: the reference contains connected, populated serial sessions; the implementation capture intentionally uses three disconnected, empty sessions so no physical device is required.
 
 ## Findings
 
 No actionable P0/P1/P2 issues remain.
 
-- Fonts and typography: compact system UI stacks and monospaced data stacks follow the reference hierarchy. The implementation uses 10 px base text to preserve the user's previously requested compact density. Chinese fallback fonts are defined for macOS, Windows, and Linux.
-- Spacing and layout rhythm: the monitor remains the dominant region, the left rail stays narrow, the send composer is a single compact row, and the multi-command drawer is height-constrained. No persistent control is clipped at the captured viewport.
-- Colors and visual tokens: the implementation consistently uses deep navy/graphite surfaces, 1 px blue-gray dividers, cyan primary actions, green RX/connected state, blue TX state, and red error state.
-- Image and icon fidelity: no raster imagery is required by this tool UI. Sidebar actions use GTK's bundled symbolic icon library; no text glyph, handcrafted SVG, or placeholder icon remains.
-- Copy and content: serial controls, display settings, logging, send settings, virtual pairs, multi-command order/delay fields, and saved button labels retain their existing product behavior and Chinese terminology.
+- The main window owns one notebook and each tab owns an independent serial session, monitor buffer, send state, automation state, quick-command rows, log output, and settings path.
+- The two-line tabs match the selected direction: status dot, editable friendly name, port and baud summary, unread badge, and close action are visible without opening the session.
+- Tabs use content-sized packing rather than stretching across the full header. This preserves room for additional serial sessions and keeps the current session clear.
+- The existing dark modern-instrument-console tokens, compact typography, navigation rail, connection drawer, monitor, composer, and multi-command panel remain visually consistent.
+- Dynamic controls use GTK widgets and bundled symbolic icons; no placeholder graphics or text-glyph icons were introduced.
 
-## Intentional Adaptations
+## Interaction and Safety Checks
 
-- The reference shows connection settings in a right inspector. The implementation keeps the established product requirement that connection controls live in a top drawer and automatically collapse after connection; the compact persistent header still shows connection status and configuration summary.
-- The source contains live RX/TX traffic while the implementation screenshot is an offline/disconnected state. This changes sample content, not structure, spacing, or behavior; RX/TX byte and line counters are now live and update from actual traffic.
-- Multi-command rows continue to use `顺序 = 0` as the disabled state, matching the existing saved configuration model, instead of adding the reference's redundant enable checkbox.
+- The plus button creates a new independent serial session and activates its tab.
+- Switching tabs clears that tab's unread counter; background RX increments the inactive tab badge, capped visually at `99+`.
+- Double-clicking a tab name opens the rename popover; Enter or “保存名称” applies the name.
+- Closing a disconnected tab removes it immediately.
+- Closing a connected tab requires a second click within three seconds, preventing an accidental disconnect.
+- Closing the last tab automatically creates a fresh session so the main window never becomes unusable.
+- Tabs are reorderable and the header becomes scrollable as the session count grows.
 
 ## Comparison History
 
-1. Initial implementation:
-   - P2: several sidebar icon names were unavailable in the packaged GTK runtime and rendered as missing-image symbols.
-   - P2: the expanded multi-command panel consumed too much monitor height.
-2. Fixes:
-   - Replaced sidebar icons with verified GTK-bundled symbolic assets.
-   - Constrained the drawer to a 184 px panel with a 128 px scroll viewport.
-3. Post-fix evidence:
-   - `artifacts/design-qa/implementation-multi.png` shows distinct icons, a compact four-row drawer viewport, and an unclipped monitor/composer/status layout.
-   - `artifacts/design-qa/comparison-full.png` confirms the overall information hierarchy and dark instrument-console visual language.
-   - `artifacts/design-qa/comparison-bottom-panel.png` confirms row alignment, control density, compact input sizing, and action placement.
+1. V2 exposed a P2 layout issue: GTK propagated horizontal expansion from the tab's text container, causing three tabs to divide the whole header equally.
+2. V4 removed that expansion request while retaining the tab's minimum readable width.
+3. `artifacts/design-qa/multitab-v4-final.jpg` confirms compact three-tab packing with unused capacity for more sessions.
+4. `artifacts/design-qa/multitab-v4-comparison.jpg` confirms the selected two-line, status-rich hierarchy and the established dark visual language.
 
-## Primary Interactions Tested
+## Build and Test Evidence
 
-- Main window launches from the packaged macOS app.
-- Multi-command drawer expands from the left navigation and remains within the viewport.
-- macOS build and four native tests pass.
-- Windows x64 cross-build completes successfully.
+- Native macOS GUI build completed successfully.
+- Windows x64 cross-build completed successfully.
+- Four native tests passed: port discovery, dropdown model, virtual port pair, and ring buffer.
+- `git diff --check` completed without whitespace errors.
 
 ## Follow-up Polish
 
-- P3: capture a connected session with real RX/TX traffic for a content-level comparison against the populated reference state.
-- P3: tune platform-specific font antialiasing after visual review on a physical Windows display.
+- P3: verify simultaneous RX/TX using two physical ports or a trusted virtual pair on each target operating system.
+- P3: capture a populated Windows session to fine-tune platform-specific font rendering.
+- P3: optionally persist open tab count and friendly tab names across restarts if session restoration is desired later.
 
 final result: passed
