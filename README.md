@@ -2,9 +2,15 @@
 
 SerialLab 是面向 macOS、Windows 和 Linux 的低占用串口调试工具。第一阶段使用 C11、GTK 4 和 libserialport，界面采用“现代仪器台”风格。
 
+## 界面预览
+
+![SerialLab 多串口标签主界面](artifacts/design-qa/multitab-v4-final.jpg)
+
+主窗口可同时管理多个独立串口会话。每个标签均拥有自己的连接参数、收发监视器、发送配置、多发命令和离线日志。
+
 ## 下载
 
-预编译程序可从 GitHub Releases 下载：
+最新预编译程序可从 [GitHub Releases](https://github.com/longyundafei/seriallab/releases/latest) 下载：
 
 - macOS 26 或更高版本，Apple Silicon（ARM64）
 - Windows 10/11，x64
@@ -13,9 +19,14 @@ SerialLab 是面向 macOS、Windows 和 Linux 的低占用串口调试工具。�
 
 ## 当前能力
 
+- 单个主窗口支持多个可创建、切换、重命名、排序和关闭的串口标签
+- 每个标签拥有独立串口连接、收发缓存、自动发送、多发命令和日志配置
+- 标签直接显示连接状态、端口、波特率和后台接收未读数量
+- 连接中的标签采用二次确认关闭，避免意外断开设备
 - 自动枚举串口，并配置 50 bps 至 2 Mbps 波特率、数据位、奇偶校验、停止位和软/硬件流控
 - 在 macOS 上补充扫描 `socat` 等工具创建的 `/dev/ttys*` 伪终端
 - “工具 → 虚拟串口对”可创建、管理和删除相互连通的测试端口
+- 创建或删除虚拟串口对后，所有已打开标签的端口列表会同步刷新
 - macOS/Linux 直接使用 C/POSIX PTY 与内部事件桥接，不依赖 `socat` 或脚本
 - Windows 可调用已安装的 com0com 驱动创建和删除真实虚拟 COM 口
 - 阻塞式后台读取，空闲时不进行忙轮询
@@ -34,7 +45,7 @@ SerialLab 是面向 macOS、Windows 和 Linux 的低占用串口调试工具。�
 - 每条记录包含字符串/HEX、行尾和配置驱动的发送按钮
 - 多条发送采用无卡片边框的单行紧凑布局
 - 每条可配置发送顺序和相对延迟，支持按序持续循环发送
-- 多条发送记录自动保存到用户配置目录的 `seriallab/quick-strings.ini`
+- 各标签的多条发送记录分别保存到用户配置目录的 `seriallab/quick-strings*.ini`
 - 数据监视器最多保留 20,000 行，持续接收时自动移除最早内容
 - 支持将当前显示缓冲区和后续收发内容写入离线日志
 - 日志文件使用年月日时分秒命名，单文件达到 10 MiB 后自动轮转
@@ -140,7 +151,7 @@ socat -d -d pty,raw,echo=0,mode=660 pty,raw,echo=0,mode=660
 
 ## 下一阶段
 
-- 多会话和吞吐量统计
+- 会话标签和自定义名称的启动恢复
 - Linux 打包与多平台 CI
 
 ## 开源许可证
