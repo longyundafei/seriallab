@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(SerialLab VERSION 0.1.0 LANGUAGES C)
+project(SerialLab VERSION 0.2.0 LANGUAGES C)
 
 option(SERIALLAB_BUILD_GUI "Build the GTK 4 desktop application" ON)
 option(SERIALLAB_BUILD_TESTS "Build unit tests" ON)
